@@ -12,11 +12,12 @@ supermimic/
 ├── scripts/
 │   ├── pull_logs.sh                       # Tar-over-SSH lightweight log/ONNX/MP4 pull + offline HTML builder
 │   ├── run_local_nav_sim.sh               # Standalone local Go2 interactive 3D navigation simulator launcher
-│   └── run_multisize_avoid_suite.sh       # End-to-end S/M/L/XL benchmark + avoidance training & eval suite
+│   ├── run_multisize_avoid_suite.sh       # End-to-end S/M/L/XL benchmark + avoidance training & eval suite
+│   └── run_xl_train.sh                    # Full 4000-iteration XL (24.64M) L40S training script
 ├── nav_sim/                               # [NEW] Real-time interactive MuJoCo Studio Go2 navigation arena
 │   ├── messages.py                        # Sim <-> Viewer snapshots (waypoints, WASD teleop, camera 3-ch telemetry)
 │   ├── sim_plugin.py                      # 14m x 10m multi-zone facility (pillars + 6-step stairs + 50Hz ONNX)
-│   └── viewer_plugin.py                   # Interactive 2D click-to-go radar, WASD drive, S/M/L hot-swap & 3-ch HUD
+│   └── viewer_plugin.py                   # Interactive 2D click-to-go radar, WASD drive, S/M/L/XL hot-swap & 3-ch HUD
 ├── src/supermimic/
 │   ├── quad/                              # [NEW] Quadruped Perceptive & Avoidance SuperMimic package
 │   │   ├── assets/
@@ -72,7 +73,7 @@ All 4 presets share the exact same ONNX input/output contract `(proprio [1,42], 
 | **`small`** | **`0.837 M`** | `1` spatial block (`D=64`), `2` queries | `1 × 256` (`256D`) | `3.39 M` | `3.23 MB` / `1.61 MB` | `0.641 ms` | `0.292 m/s` / `3` falls (`0` hits) |
 | **`medium`** *(Recommended)* | **`3.501 M`** | `2` spatial blocks (`D=160`), `4` queries | `2 × 384` (`768D`) | `7.40 M` | `13.38 MB` / `6.69 MB` | `0.835 ms` | **`0.174 m/s` / `0` falls (`0` hits)** |
 | **`large`** | **`10.677 M`** | `4` spatial blocks (`D=256`), `6` queries | `3 × 512` (`1536D`) | `13.46 M` | `40.74 MB` / `20.37 MB` | `1.359 ms` | **`0.078 m/s` / `0` falls (`0` hits)** |
-| **`xl`** | **`24.637 M`** | `5` spatial blocks (`D=384`), `8` queries | `3 × 704` (`2112D`) | `21.56 M` | `93.96 MB` / `46.98 MB` | `1.130 ms` | Benchmark / Teacher ceiling |
+| **`xl`** *(Teacher Ceiling)* | **`24.637 M`** | `5` spatial blocks (`D=384`), `8` queries | `3 × 704` (`2112D`) | `21.56 M` | `94.12 MB` / `47.06 MB` | `1.130 ms` | **`0.046 m/s` / `0` falls (`0` hits)** |
 
 ### Upgraded 3-Channel `6 cm` Spatial Perception & Differentiable ESDF Obstacle Avoidance
 1. **3-Channel Spatial Map (`[3, 20, 24]` = `1440D`)**:
