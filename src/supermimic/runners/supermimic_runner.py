@@ -400,13 +400,19 @@ class SuperMimicRunner:
     }
 
     default_name = f"{self.task_id}-{log_dir.name}"
+    import os
+
+    if os.environ.get("WANDB_MODE", "").lower() in {"disabled", "off"}:
+      print("[INFO] WANDB_MODE=disabled; skipping W&B cloud initialization.")
+      return
+
     wandb.init(
       project=self.cfg.wandb_project,
       name=self.cfg.run_name or default_name,
       config=wandb_config,
     )
 
-    if self.registry_name:
+    if self.registry_name and wandb.run is not None:
       api = wandb.Api()
       for name in self.registry_name.split(","):
         name = name.strip()
@@ -421,7 +427,9 @@ class SuperMimicRunner:
     env_close_fn = getattr(self.env, "close", None)
     if env_close_fn:
       env_close_fn()
-    wandb.finish()
+    self.logger.close()
+    if wandb.run is not None:
+      wandb.finish()
 
   def _init_policy(self) -> None:
     actor = build_actor(self.cfg, self._wm, self.device)
@@ -642,7 +650,6 @@ class SuperMimicRunner:
         num_collected_steps = 0
 
       if step % self.cfg.save_interval == 0:
-        assert wandb.run is not None  # _init_wandb ran before the loop
         # The previous version must be logged before its files are overwritten.
         if upload is not None:
           upload.result()
@@ -657,6 +664,11 @@ class SuperMimicRunner:
           torch.save(critic.state_dict(), critic_path)
           checkpoint_files.append(critic_path)
         # Skip ONNX export on huge datasets.
+        run_label = (
+          wandb.run.name
+          if wandb.run is not None
+          else (self.cfg.run_name or f"{self.task_id}-{log_dir.name}")
+        )
         if (
           self._representation.actor_obs_mode == "proprio"
           and self.motion.time_step_total <= 15_000
@@ -665,10 +677,11 @@ class SuperMimicRunner:
             actor=self.policy_learner.actor,
             env=self.env.unwrapped,
             path=str(log_dir),
-            run_name=wandb.run.name,
+            run_name=run_label,
             term_widths=self._representation.proprio_term_widths(self._num_actions),
           )
-        upload = uploader.submit(log_model_artifact, checkpoint_files)
+        if wandb.run is not None:
+          upload = uploader.submit(log_model_artifact, checkpoint_files)
 
     uploader.shutdown()
     self._cleanup()

@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import json
+import os
 import statistics
 import time
 from collections import deque
+from pathlib import Path
+from typing import Any, Literal
 
 import torch
-import wandb
+
+LoggerBackend = Literal["auto", "local", "swanlab", "tensorboard", "wandb"]
 
 
 class Logger:
-  """Episode statistics of the real env, logged as one W&B row and one console
-  block per log call."""
+  """Episode statistics and training metrics logger supporting local JSONL,
+  SwanLab (offline/local or cloud), TensorBoard, and optional W&B."""
 
   def __init__(
     self,
@@ -18,25 +23,128 @@ class Logger:
     num_envs: int,
     max_episode_length: int,
     device: str,
+    log_dir: Path | str | None = None,
+    backend: LoggerBackend = "auto",
+    project: str = "supermimic",
+    config: dict[str, Any] | None = None,
   ) -> None:
     self.run_name = run_name
     self.num_envs = num_envs
     self.max_episode_length = max_episode_length
     self.device = device
+    self.log_dir = Path(log_dir) if log_dir is not None else None
+    self.project = project
 
     self.tot_timesteps = 0
     self.tot_time = 0.0
 
     # Create buffers
-    self.ep_extras = []
-    self.rewbuffer = deque(maxlen=100)
-    self.lenbuffer = deque(maxlen=100)
+    self.ep_extras: list[dict[str, Any]] = []
+    self.rewbuffer: deque[float] = deque(maxlen=100)
+    self.lenbuffer: deque[float] = deque(maxlen=100)
     self.cur_reward_sum = torch.zeros(
       self.num_envs, dtype=torch.float, device=self.device
     )
     self.cur_episode_length = torch.zeros(
       self.num_envs, dtype=torch.float, device=self.device
     )
+
+    self._jsonl_path: Path | None = None
+    if self.log_dir is not None:
+      self.log_dir.mkdir(parents=True, exist_ok=True)
+      self._jsonl_path = self.log_dir / "metrics.jsonl"
+      if config is not None:
+        with open(self.log_dir / "run_config.json", "w", encoding="utf-8") as f:
+          json.dump(config, f, indent=2, default=str)
+
+    self.backend = self._resolve_backend(backend)
+    self._swan_run: Any = None
+    self._tb_writer: Any = None
+    self._init_backend(config)
+
+  @staticmethod
+  def _resolve_backend(backend: LoggerBackend) -> str:
+    if backend != "auto":
+      return backend
+    wandb_disabled = os.environ.get("WANDB_MODE", "").lower() in {"disabled", "off"}
+    if not wandb_disabled:
+      try:
+        import wandb
+
+        if wandb.run is not None:
+          return "wandb"
+      except ImportError:
+        pass
+    try:
+      import swanlab  # noqa: F401
+
+      return "swanlab"
+    except ImportError:
+      pass
+    try:
+      from torch.utils.tensorboard import SummaryWriter  # noqa: F401
+
+      return "tensorboard"
+    except ImportError:
+      return "local"
+
+  def _init_backend(self, config: dict[str, Any] | None) -> None:
+    if self.backend == "swanlab":
+      try:
+        import swanlab
+
+        swan_mode = os.environ.get("SWANLAB_MODE", "local")
+        default_swan_dir = (
+          str(self.log_dir / "swanlog") if self.log_dir is not None else "./swanlog"
+        )
+        swan_logdir = os.environ.get("SWANLAB_LOG_DIR", default_swan_dir)
+        Path(swan_logdir).mkdir(parents=True, exist_ok=True)
+        self._swan_run = swanlab.init(
+          project=self.project,
+          experiment_name=self.run_name,
+          config=config or {},
+          logdir=swan_logdir,
+          mode=swan_mode,
+        )
+        print(
+          f"[INFO] Logger initialized with SwanLab (mode={swan_mode}, logdir={swan_logdir})"
+        )
+        return
+      except Exception as exc:
+        print(f"[WARN] SwanLab init failed ({exc}), falling back to TensorBoard/local.")
+        self.backend = "tensorboard"
+
+    if self.backend == "tensorboard" and self.log_dir is not None:
+      try:
+        from torch.utils.tensorboard import SummaryWriter
+
+        tb_dir = self.log_dir / "tb"
+        self._tb_writer = SummaryWriter(log_dir=str(tb_dir))
+        print(f"[INFO] Logger initialized with TensorBoard (logdir={tb_dir})")
+        return
+      except Exception as exc:
+        print(f"[WARN] TensorBoard init failed ({exc}), falling back to local JSONL.")
+        self.backend = "local"
+
+    if self.backend == "local":
+      print(f"[INFO] Logger initialized with local JSONL ({self._jsonl_path})")
+
+  def close(self) -> None:
+    if self._swan_run is not None:
+      try:
+        import swanlab
+
+        swanlab.finish()
+      except Exception:
+        pass
+      self._swan_run = None
+    if self._tb_writer is not None:
+      try:
+        self._tb_writer.flush()
+        self._tb_writer.close()
+      except Exception:
+        pass
+      self._tb_writer = None
 
   def process_env_step(
     self,
@@ -106,7 +214,7 @@ class Logger:
       f"""\033[1m{f" Learning iteration {it}/{total_it} ".center(width)}\033[0m \n\n"""
     )
 
-    log_string += f"""{"Run name:":>{pad}} {self.run_name}\n"""
+    log_string += f"""{"Run name:":>{pad}} {self.run_name} ({self.backend})\n"""
 
     log_string += (
       f"""{"Total steps:":>{pad}} {self.tot_timesteps} \n"""
@@ -167,17 +275,35 @@ class Logger:
       torch.stack([loss_dict[k] for k in on_device]).tolist() if on_device else []
     )
     losses = {**loss_dict, **dict(zip(on_device, values, strict=True))}
-    row = losses | {
-      "Perf/total_fps": fps,
-      "Perf/collection_time": collect_time,
-      "Perf/wm_learning_time": wm_learn_time,
-      "Perf/policy_learning_time": policy_learn_time,
+    row: dict[str, float] = {k: float(v) for k, v in losses.items()} | {
+      "Perf/total_fps": float(fps),
+      "Perf/collection_time": float(collect_time),
+      "Perf/wm_learning_time": float(wm_learn_time),
+      "Perf/policy_learning_time": float(policy_learn_time),
     }
     if len(self.rewbuffer) > 0:
-      row["Train/mean_reward"] = statistics.mean(self.rewbuffer)
-      row["Train/mean_episode_length"] = statistics.mean(self.lenbuffer)
-    row |= {k if "/" in k else f"Episode/{k}": v for k, v in extras.items()}
-    wandb.log(row, step=it)
+      row["Train/mean_reward"] = float(statistics.mean(self.rewbuffer))
+      row["Train/mean_episode_length"] = float(statistics.mean(self.lenbuffer))
+    row |= {k if "/" in k else f"Episode/{k}": float(v) for k, v in extras.items()}
+
+    if self._jsonl_path is not None:
+      record = {"step": it, "tot_timesteps": self.tot_timesteps, "wall_time": self.tot_time, **row}
+      with open(self._jsonl_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+    if self.backend == "wandb":
+      import wandb
+
+      if wandb.run is not None:
+        wandb.log(row, step=it)
+    elif self.backend == "swanlab" and self._swan_run is not None:
+      import swanlab
+
+      swanlab.log(row, step=it)
+    elif self.backend == "tensorboard" and self._tb_writer is not None:
+      for k, v in row.items():
+        self._tb_writer.add_scalar(k, v, global_step=it)
+
     print(
       self._build_console_log(
         it,
@@ -191,6 +317,7 @@ class Logger:
         iteration_time,
         width,
         pad,
-      )
+      ),
+      flush=True,
     )
     self.ep_extras.clear()
