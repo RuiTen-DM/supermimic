@@ -14,17 +14,30 @@ from mjlab.utils.lab_api.math import matrix_from_quat, quat_mul
 def extract_action_scale_offset(env: object) -> tuple[torch.Tensor, torch.Tensor]:
   """Extract action scale and default offset from an env's action manager.
 
-  Returns 1-D tensors (squeezed to a single row if batched).
+  Handles both wrapped (RslRlVecEnvWrapper) and unwrapped envs, as well as
+  scalar float or tensor ``action_term.scale`` / ``_offset``.
   """
-  action_manager = env.unwrapped.action_manager
+  unwrapped = getattr(env, "unwrapped", env)
+  action_manager = unwrapped.action_manager
   action_term = action_manager.get_term(action_manager.active_terms[0])
-  device = env.unwrapped.device
-  scale = action_term.scale.to(device).float()
-  if scale.dim() > 1:
-    scale = scale[0:1]
-  offset = action_term._offset.to(device).float()
-  if offset.dim() > 1:
-    offset = offset[0:1]
+  device = unwrapped.device
+  act_dim = action_manager.total_action_dim
+
+  raw_scale = action_term.scale
+  if isinstance(raw_scale, (int, float)):
+    scale = torch.full((1, act_dim), float(raw_scale), device=device, dtype=torch.float32)
+  else:
+    scale = raw_scale.to(device).float()
+    if scale.dim() > 1:
+      scale = scale[0:1]
+
+  raw_offset = action_term._offset
+  if isinstance(raw_offset, (int, float)):
+    offset = torch.full((1, act_dim), float(raw_offset), device=device, dtype=torch.float32)
+  else:
+    offset = raw_offset.to(device).float()
+    if offset.dim() > 1:
+      offset = offset[0:1]
   return scale, offset
 
 
