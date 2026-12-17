@@ -48,6 +48,11 @@ def main() -> None:
     return_unknown_args=True,
     config=mjlab.TYRO_FLAGS,
   )
+  if chosen_task in supermimic.tasks.QUAD_TASK_SPECS:
+    from supermimic.scripts.train_quad import main as train_quad_main
+
+    train_quad_main()
+    return
   args = tyro.cli(
     TrainConfig,
     args=remaining_args,

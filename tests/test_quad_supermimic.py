@@ -1,0 +1,211 @@
+"""Unit tests for Multi-Size Spatial Perceptive Quadruped SuperMimic, ESDF, Ray Occlusion & Logger."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+
+from supermimic.quad.goal_command import compute_body_goal_cmd
+from supermimic.quad.quad_models import (
+  GruPerceptiveActor,
+  QuadModelSize,
+  SpatialPerceptiveActor,
+)
+from supermimic.quad.terrain_map import (
+  CameraRayOcclusionLUT,
+  DifferentiableTerrainMap,
+  corrupt_head_camera_scan,
+  make_grid_xy_offsets,
+)
+from supermimic.utils.logger import Logger
+
+
+def test_differentiable_terrain_map_gradients() -> None:
+  """Verify bilinear grid_sample terrain lookup carries smooth spatial gradients."""
+  xs = torch.linspace(-4.0, 4.0, 81)
+  stair_row = torch.floor((xs + 4.0) / 0.4) * 0.12
+  hmap = stair_row.unsqueeze(0).repeat(61, 1).unsqueeze(0).unsqueeze(0)
+  tmap = DifferentiableTerrainMap(
+    hmap=hmap,
+    x_min=-4.0,
+    x_max=4.0,
+    y_min=-3.0,
+    y_max=3.0,
+    max_distance=5.0,
+    resolution=0.10,
+    max_climb_height=0.17,
+  )
+  # Pure 12cm staircase must NOT trigger false-positive non-climbable obstacles
+  assert not tmap.has_obstacles
+
+  xy = torch.tensor([[0.15, 0.0], [1.25, -0.2]], requires_grad=True)
+  z = tmap.query_points(xy)
+  z.sum().backward()
+  assert xy.grad is not None
+  assert torch.isfinite(xy.grad).all()
+  assert xy.grad[:, 0].abs().sum() > 0.0
+
+  offsets, shape = make_grid_xy_offsets((1.2, 0.9), 0.1, (0.75, 0.0))
+  root_pos = torch.tensor([[0.0, 0.0, 0.5]], requires_grad=True)
+  root_quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], requires_grad=True)
+  scan = tmap.query_yaw_grid(root_pos, root_quat, offsets)
+  assert scan.shape == (1, offsets.shape[0])
+  noisy = corrupt_head_camera_scan(scan, shape)
+  assert noisy.shape == scan.shape
+
+
+def test_esdf_and_camera_ray_occlusion_behind_pillar() -> None:
+  """Verify tall pillars generate accurate signed ESDF gradients and cast geometric camera shadows."""
+  res = 0.04
+  xs = torch.arange(-3.0, 3.0 + 0.5 * res, res)
+  ys = torch.arange(-3.0, 3.0 + 0.5 * res, res)
+  gx, gy = torch.meshgrid(xs, ys, indexing="xy")
+  # Place a 0.78m cylindrical pillar of radius 0.20m centered at (x=0.80, y=0.0)
+  in_pillar = ((gx - 0.80) ** 2 + gy**2) <= (0.20**2)
+  hmap = torch.where(in_pillar, torch.full_like(gx, 0.78), torch.zeros_like(gx))
+  tmap = DifferentiableTerrainMap(
+    hmap=hmap.unsqueeze(0).unsqueeze(0),
+    x_min=-3.0,
+    x_max=float(xs[-1]),
+    y_min=-3.0,
+    y_max=float(ys[-1]),
+    resolution=res,
+    max_climb_height=0.17,
+  )
+  assert tmap.has_obstacles
+
+  # Query ESDF inside pillar, near pillar surface, and far away
+  pts = torch.tensor([[0.80, 0.0], [0.40, 0.0], [-1.0, 0.0]], requires_grad=True)
+  esdf, normals = tmap.query_esdf_and_normal(pts)
+  assert esdf[0].item() < 0.0  # Inside solid pillar
+  assert 0.12 < esdf[1].item() < 0.28  # ~0.20m outside radius-0.20m pillar at x=0.80
+  assert normals[1, 0].item() < -0.85  # Outward normal on -X face points in -X direction!
+  esdf.sum().backward()
+  assert pts.grad is not None and torch.isfinite(pts.grad).all()
+
+  # Verify head-camera line-of-sight ray occlusion casts shadow behind pillar (x > 1.05, y ~ 0)
+  cam_off, cam_shape = make_grid_xy_offsets((1.38, 1.14), 0.06, (0.84, 0.0))
+  lut = CameraRayOcclusionLUT(cam_off, cam_shape, (0.288, 0.0, 0.077))
+  r_pos = torch.tensor([[0.0, 0.0, 0.31]])
+  r_quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+  spatial = tmap.query_spatial_cam_map(
+    r_pos, r_quat, cam_off, cam_shape, lut, nominal_base_height=0.31, corrupt=False
+  ).view(1, 3, cam_shape[0], cam_shape[1])
+
+  vis_ch = spatial[0, 2]  # [20, 24]
+  mid_y = cam_shape[0] // 2
+  # Front of pillar (ix=5 -> x ~ 0.45m) is visible; directly behind pillar (ix=20 -> x ~ 1.35m) is occluded!
+  assert vis_ch[mid_y, 5].item() > 0.5
+  assert vis_ch[mid_y, 20].item() < 0.5
+
+
+@pytest.mark.parametrize(
+  ("size", "min_m", "max_m"),
+  [
+    ("small", 0.55, 1.40),
+    ("medium", 2.50, 5.20),
+    ("large", 8.50, 15.50),
+    ("xl", 20.00, 33.00),
+  ],
+)
+def test_multi_size_spatial_perceptive_actors(
+  size: QuadModelSize, min_m: float, max_m: float
+) -> None:
+  """Verify all 4 Orin Nano model sizes (S/M/L/XL) scale cleanly and run recurrently."""
+  chw = (3, 20, 24)
+  cam_dim = chw[0] * chw[1] * chw[2]
+  actor = SpatialPerceptiveActor(
+    proprio_dim=42,
+    cmd_dim=3,
+    cam_scan_dim=cam_dim,
+    action_dim=12,
+    spatial_cam_chw=chw,
+    model_size=size,
+  )
+  params_m = sum(p.numel() for p in actor.parameters()) / 1e6
+  assert min_m <= params_m <= max_m, f"{size} actor had {params_m:.2f}M params"
+
+  b = 4
+  p = torch.randn(b, 42)
+  c = torch.randn(b, 3)
+  cam = torch.randn(b, cam_dim).clamp(-1.0, 1.0)
+  h0 = torch.zeros(b, actor.gru_hidden_dim)
+  actor.update_normalization(p, c, cam)
+  act, h1 = actor(p, c, cam, h0)
+  assert act.shape == (b, 12)
+  assert h1.shape == (b, actor.gru_hidden_dim)
+  assert torch.isfinite(act).all() and (act.abs() <= 4.0).all()
+
+
+def test_differentiable_body_goal_cmd() -> None:
+  """Verify body-frame local goal direction rotates differentiably with yaw."""
+  pos = torch.tensor([[1.0, 2.0, 0.31]], requires_grad=True)
+  # 90 deg yaw (+Y in world) -> quat = (cos(45°), 0, 0, sin(45°))
+  s45 = 2.0**-0.5
+  quat = torch.tensor([[s45, 0.0, 0.0, s45]], requires_grad=True)
+  goal = torch.tensor([[1.0, 5.0, 0.9]])  # 3m along +Y in world -> straight ahead (+X) in body!
+  cmd = compute_body_goal_cmd(pos, quat, goal)
+  assert cmd.shape == (1, 3)
+  assert cmd[0, 0].item() > 0.98
+  assert abs(cmd[0, 1].item()) < 0.05
+  assert abs(cmd[0, 2].item() - 0.9) < 0.05
+  cmd.sum().backward()
+  assert pos.grad is not None and quat.grad is not None
+
+
+def test_gru_perceptive_actor_parameter_budget_and_shapes() -> None:
+  """Verify legacy GruPerceptiveActor remains backward-compatible."""
+  actor = GruPerceptiveActor(
+    proprio_dim=42,
+    cmd_dim=3,
+    cam_scan_dim=130,
+    action_dim=12,
+    cam_embed_dim=64,
+    gru_hidden_dim=256,
+    mlp_hidden_dims=(512, 256, 128),
+  )
+  n_params = sum(p.numel() for p in actor.parameters())
+  assert 500_000 <= n_params <= 1_500_000
+
+  b = 8
+  p = torch.randn(b, 42)
+  c = torch.randn(b, 3)
+  cam = torch.randn(b, 130)
+  h0 = torch.zeros(b, 256)
+  actor.update_normalization(p, c, cam)
+  act, h1 = actor(p, c, cam, h0)
+  assert act.shape == (b, 12)
+  assert h1.shape == (b, 256)
+  assert (act.abs() <= 4.0).all()
+
+
+def test_local_logger_without_wandb(tmp_path: Path) -> None:
+  """Verify Logger writes metrics.jsonl and run_config.json cleanly offline."""
+  logger = Logger(
+    run_name="unit-test-quad",
+    num_envs=4,
+    max_episode_length=100,
+    device="cpu",
+    log_dir=tmp_path,
+    backend="local",
+    config={"robot": "go2"},
+  )
+  logger.process_env_step(
+    rewards=torch.ones(4),
+    terminated=torch.tensor([True, False, False, False]),
+    extras={},
+  )
+  logger.log(
+    it=0,
+    total_it=10,
+    collect_time=0.1,
+    wm_learn_time=0.2,
+    policy_learn_time=0.3,
+    loss_dict={"Loss/state": torch.tensor(0.05), "Policy/reward": 2.1},
+    num_collected_steps=40,
+  )
+  logger.close()
+  assert (tmp_path / "run_config.json").exists()
+  assert (tmp_path / "metrics.jsonl").exists()

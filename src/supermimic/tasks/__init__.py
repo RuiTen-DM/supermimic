@@ -1,30 +1,50 @@
-"""Register SuperMimic tasks."""
+"""Register SuperMimic tasks (humanoid tracking & quadruped perceptive locomotion/avoidance)."""
 
 from mjlab.tasks.registry import load_rl_cfg, register_mjlab_task
 
+from supermimic.quad.env_cfgs import make_quad_env_cfg
+
 from .env_cfgs import gencoord_env_cfg, maxcoord_env_cfg
 
-# We reuse the RL config from the base tracking task
+# Humanoid G1 tracking tasks
 BASE_TASK_ID = "Mjlab-Tracking-Flat-Unitree-G1"
 
-try:
-  register_mjlab_task(
-    task_id="SuperMimic-GenCoord-G1",
-    env_cfg=gencoord_env_cfg(),
-    play_env_cfg=gencoord_env_cfg(play=True),
-    rl_cfg=load_rl_cfg(BASE_TASK_ID),
-  )
-except ValueError:
-  # Already registered
-  pass
+for _tid, _cfg_fn in (
+  ("SuperMimic-GenCoord-G1", gencoord_env_cfg),
+  ("SuperMimic-MaxCoord-G1", maxcoord_env_cfg),
+):
+  try:
+    register_mjlab_task(
+      task_id=_tid,
+      env_cfg=_cfg_fn(),
+      play_env_cfg=_cfg_fn(play=True),
+      rl_cfg=load_rl_cfg(BASE_TASK_ID),
+    )
+  except ValueError:
+    pass
 
-try:
-  register_mjlab_task(
-    task_id="SuperMimic-MaxCoord-G1",
-    env_cfg=maxcoord_env_cfg(),
-    play_env_cfg=maxcoord_env_cfg(play=True),
-    rl_cfg=load_rl_cfg(BASE_TASK_ID),
-  )
-except ValueError:
-  # Already registered
-  pass
+# Unitree Quadruped (Go2, Go1, B2) flat, continuous-stair, and local-goal obstacle-avoidance tasks
+QUAD_BASE_RL_TASK = "Mjlab-Velocity-Flat-Unitree-Go1"
+
+QUAD_TASK_SPECS = {
+  "SuperMimic-Quad-Flat-Go2": ("go2", "flat"),
+  "SuperMimic-Quad-Stairs-Go2": ("go2", "stairs"),
+  "SuperMimic-Quad-Avoid-Go2": ("go2", "avoid"),
+  "SuperMimic-Quad-Flat-Go1": ("go1", "flat"),
+  "SuperMimic-Quad-Stairs-Go1": ("go1", "stairs"),
+  "SuperMimic-Quad-Avoid-Go1": ("go1", "avoid"),
+  "SuperMimic-Quad-Flat-B2": ("b2", "flat"),
+  "SuperMimic-Quad-Stairs-B2": ("b2", "stairs"),
+  "SuperMimic-Quad-Avoid-B2": ("b2", "avoid"),
+}
+
+for _q_tid, (_robot, _mode) in QUAD_TASK_SPECS.items():
+  try:
+    register_mjlab_task(
+      task_id=_q_tid,
+      env_cfg=make_quad_env_cfg(_robot, _mode, play=False),  # type: ignore[arg-type]
+      play_env_cfg=make_quad_env_cfg(_robot, _mode, play=True),  # type: ignore[arg-type]
+      rl_cfg=load_rl_cfg(QUAD_BASE_RL_TASK),
+    )
+  except ValueError:
+    pass
