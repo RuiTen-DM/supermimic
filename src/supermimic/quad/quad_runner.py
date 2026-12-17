@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 import shutil
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from tensordict import TensorDict
@@ -58,6 +58,9 @@ class QuadRunnerCfg:
   # Multi-size family targeting Jetson Orin Nano 8GB: "small" | "medium" | "large" | "xl"
   model_size: QuadModelSize = "medium"
   use_spatial_perception: bool = True
+  actor_perception: Literal["camera", "none"] = "camera"
+  """``none`` trains a blind (proprio + cmd + GRU) actor; the world model and critic keep the
+  privileged terrain map. Set ``policy.terrain_pred_weight > 0`` to add the terrain head."""
 
   buffer_size: int = 240
   max_iterations: int = 3500
@@ -92,6 +95,11 @@ class QuadRunnerCfg:
 
 def count_parameters(module: torch.nn.Module) -> int:
   return sum(p.numel() for p in module.parameters())
+
+
+def _deploy_param_count(actor: torch.nn.Module) -> int:
+  fn = getattr(actor, "deploy_parameters", None)
+  return int(fn()) if callable(fn) else count_parameters(actor)
 
 
 def sample_quad_start(
@@ -250,8 +258,11 @@ class QuadSuperMimicRunner:
       use_spatial_perception=self.cfg.use_spatial_perception,
       reward_cfg=self.cfg.rewards,
       termination_softness=self.cfg.termination_softness,
+      actor_uses_cam=self.cfg.actor_perception == "camera",
+      terrain_target=self.cfg.policy.terrain_pred_weight > 0.0,
       device=self.device,
     )
+    self.actor_uses_cam = self.wm_env.cam_scan_dim > 0
     if torch.cuda.is_available() and torch.device(self.device).type == "cuda":
       self.wm_env.step = torch.compile(self.wm_env.step)
       self.wm_env.reset = torch.compile(self.wm_env.reset)
@@ -265,9 +276,12 @@ class QuadSuperMimicRunner:
         action_dim=num_actions,
         spatial_cam_chw=self.wm_env.spatial_cam_chw,
         model_size=self.cfg.model_size,
+        terrain_pred_dim=self.wm_env.terrain_target_dim,
       ).to(self.device)
       critic_dims = preset.critic_hidden_dims
     else:
+      if self.wm_env.terrain_target_dim > 0:
+        raise ValueError("The terrain prediction head needs use_spatial_perception=True.")
       self.actor = GruPerceptiveActor(
         proprio_dim=self.representation.proprio_dim,
         cmd_dim=3,
@@ -289,7 +303,7 @@ class QuadSuperMimicRunner:
 
     print(
       f"[INFO] QuadSuperMimic Parameter Summary ({self.task_id} | size={self.cfg.model_size}):\n"
-      f"  • Deployed Actor ({self.actor.__class__.__name__}) : {count_parameters(self.actor) / 1e6:.3f} M params\n"
+      f"  • Deployed Actor ({self.actor.__class__.__name__}) : {_deploy_param_count(self.actor) / 1e6:.3f} M params (terrain head dim={self.wm_env.terrain_target_dim})\n"
       f"  • Training PerceptiveDynamics              : {count_parameters(self.dynamics) / 1e6:.3f} M params\n"
       f"  • Training PrivilegedCritic                : {count_parameters(self.critic) / 1e6:.3f} M params\n"
       f"  • Proprio={self.representation.proprio_dim}D | Cmd=3D (goal_mode={self.is_goal_mode}) | "
@@ -313,7 +327,7 @@ class QuadSuperMimicRunner:
     }
     if self.is_goal_mode:
       schema["goal_w"] = FieldSpec(3)
-    if self.is_stairs:
+    if self.actor_uses_cam:
       schema["cam_scan"] = FieldSpec(self.wm_env.cam_scan_dim)
 
     self.replay_buffer = ReplayBuffer(
@@ -357,7 +371,10 @@ class QuadSuperMimicRunner:
       sim_ctx = self.sim_context.read(self.env.unwrapped)
 
       aux_state = self.representation.extract_aux_state(curr_states)
-      _, cam_scan = self.wm_env.query_scans(aux_state, corrupt_cam=True)
+      if self.actor_uses_cam:
+        _, cam_scan = self.wm_env.query_scans(aux_state, corrupt_cam=True)
+      else:
+        cam_scan = clean_proprio.new_zeros((clean_proprio.shape[0], 0))
       noisy_proprio = self.representation.add_proprio_noise(clean_proprio)
 
       pre_h = self._actor_hidden.clone()
@@ -387,7 +404,7 @@ class QuadSuperMimicRunner:
       }
       if self.is_goal_mode and goal_w is not None:
         fields["goal_w"] = goal_w
-      if self.is_stairs:
+      if self.actor_uses_cam:
         fields["cam_scan"] = cam_scan
       self.replay_buffer.insert(TensorDict(fields, batch_size=[self.env.num_envs]))
 
@@ -461,9 +478,10 @@ class QuadSuperMimicRunner:
       "is_stairs": self.is_stairs,
       "is_goal_mode": self.is_goal_mode,
       "model_size": self.cfg.model_size,
-      "actor_params": count_parameters(self.actor),
+      "actor_params": _deploy_param_count(self.actor),
       "dynamics_params": count_parameters(self.dynamics),
       "critic_params": count_parameters(self.critic),
+      "actor_terrain_pred_dim": self.wm_env.terrain_target_dim,
       "num_envs": self.env.num_envs,
       "runner_cfg": asdict(self.cfg),
       "robot_spec": asdict(self.spec),
@@ -516,7 +534,7 @@ class QuadSuperMimicRunner:
               self.replay_buffer,
               self.cfg.policy.burn_in,
               self.cfg.policy.batch_size,
-              has_cam=self.is_stairs,
+              has_cam=self.actor_uses_cam,
             )
             for _ in range(self.cfg.policy.num_batches)
           )

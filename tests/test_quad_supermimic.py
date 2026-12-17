@@ -139,6 +139,58 @@ def test_multi_size_spatial_perceptive_actors(
   assert torch.isfinite(act).all() and (act.abs() <= 4.0).all()
 
 
+def test_blind_actor_with_terrain_prediction_head(tmp_path: Path) -> None:
+  """A blind actor ignores cam_scan, its terrain head trains the GRU, and ONNX excludes the head."""
+  import numpy as np
+  import onnx
+  import onnxruntime as ort
+
+  from supermimic.quad.quad_exporter import _FlatQuadOnnxWrapper
+
+  k_terrain = 19 * 15
+  actor = SpatialPerceptiveActor(
+    proprio_dim=42,
+    cmd_dim=3,
+    cam_scan_dim=0,
+    action_dim=12,
+    model_size="medium",
+    terrain_pred_dim=k_terrain,
+  )
+  head_params = sum(p.numel() for p in actor.terrain_head.parameters())
+  assert actor.deploy_parameters() == sum(p.numel() for p in actor.parameters()) - head_params
+  assert actor.spatial_encoder is None and actor.cam_fallback is None
+
+  b = 4
+  p, c = torch.randn(b, 42), torch.randn(b, 3)
+  h = torch.zeros(b, actor.gru_hidden_dim)
+  act_a, h_a = actor(p, c, torch.zeros(b, 0), h)
+  act_b, _ = actor(p, c, torch.randn(b, 1440), h)  # any cam input is ignored
+  assert torch.allclose(act_a, act_b)
+
+  pred = actor.predict_terrain(h_a)
+  assert pred.shape == (b, k_terrain)
+  pred.pow(2).mean().backward()
+  gru_grad = sum(
+    p.grad.abs().sum() for p in actor.gru_stack.parameters() if p.grad is not None
+  )
+  assert gru_grad > 0, "terrain loss must reach the GRU"
+
+  onnx_file = tmp_path / "blind.onnx"
+  torch.onnx.export(
+    _FlatQuadOnnxWrapper(actor.eval()),
+    (p[:1], c[:1], h[:1]),
+    str(onnx_file),
+    input_names=["proprio", "cmd", "h_in"],
+    output_names=["actions", "h_out"],
+    opset_version=18,
+    dynamo=False,
+  )
+  sess = ort.InferenceSession(str(onnx_file), providers=["CPUExecutionProvider"])
+  assert [i.name for i in sess.get_inputs()] == ["proprio", "cmd", "h_in"]
+  onnx_params = sum(int(np.prod(t.dims)) for t in onnx.load(str(onnx_file)).graph.initializer)
+  assert onnx_params < actor.deploy_parameters() + 1000
+
+
 def test_differentiable_body_goal_cmd() -> None:
   """Verify body-frame local goal direction rotates differentiably with yaw."""
   pos = torch.tensor([[1.0, 2.0, 0.31]], requires_grad=True)

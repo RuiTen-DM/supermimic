@@ -95,9 +95,16 @@ def export_quad_actor_onnx(
   scale, offset = extract_action_scale_offset(env)
   spatial_chw = getattr(actor_cpu, "spatial_cam_chw", None)
   model_size = getattr(actor_cpu, "model_size", "legacy_v1")
-  param_count = sum(p.numel() for p in actor_cpu.parameters())
+  deploy_params = getattr(actor_cpu, "deploy_parameters", None)
+  param_count = (
+    int(deploy_params())
+    if callable(deploy_params)
+    else sum(p.numel() for p in actor_cpu.parameters())
+  )
 
-  if spatial_chw is not None:
+  if actor_cpu.cam_scan_dim == 0:
+    cam_spec = None
+  elif spatial_chw is not None:
     cam_spec = {
       "lever_m_in_base": list(spec.head_cam_lever_m),
       "grid_size_xy_m": list(spec.spatial_cam_grid_size),
@@ -152,6 +159,7 @@ def export_quad_actor_onnx(
     "gru_hidden_dim": actor_cpu.gru_hidden_dim,
     "perceptive": actor_cpu.cam_scan_dim > 0,
     "cam_scan_dim": actor_cpu.cam_scan_dim,
+    "training_terrain_head_dim": getattr(actor_cpu, "terrain_pred_dim", 0),
     "head_camera_spec": cam_spec,
     "onnx_inputs": in_names,
     "onnx_outputs": ["actions", "h_out"],

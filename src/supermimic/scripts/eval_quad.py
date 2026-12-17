@@ -1,17 +1,31 @@
 """Headless evaluation, ONNX parity verification, and EGL MP4 rollout recorder for quadrupeds.
 
-Supports both velocity-commanded tasks (``Flat`` / ``Stairs``) and local-goal / desired-direction
-obstacle-avoidance tasks (``Avoid``), as well as all 4 Orin Nano model sizes (``S/M/L/XL``) and
-legacy ``v1`` checkpoints.
+Every env runs exactly one trial, taken from a seeded grid of cases
+``(terrain column, terrain level, heading) x repeats``. The terrain layout, spawn poses, goals,
+and sensor noise depend only on ``--seed``, so every checkpoint faces the same scenarios and
+the results of different checkpoints can be compared.
+
+Supports velocity-commanded tasks (``Flat`` / ``Stairs``) and local-goal obstacle-avoidance
+tasks (``Avoid``), all 4 model sizes (``S/M/L/XL``) and legacy ``v1`` checkpoints.
+
+Play-mode terrain grid of the ``Avoid`` tasks: 4 rows (difficulty = level / 3) x 5 columns:
+``0 pillars``, ``1 chicane_blocks``, ``2 stairs_with_pillars`` (spawn on the top platform:
+descent), ``3 inv_stairs_with_pillars`` (spawn in the pit: ascent), ``4 clean_stairs``
+(descent). ``Stairs`` tasks: 6 columns ``0 flat``, ``1 stairs_up_moderate`` (pyramid, spawn on
+top: descent first), ``2 stairs_down_inv`` (pit: ascent first), ``3 stairs_up_steep`` (pyramid:
+descent), ``4 slopes``, ``5 rough``. Velocity-command tasks reach the same goals through a
+proportional heading controller that turns the goal into a body twist, so both task families
+report the same success metrics. Trials end when the robot reaches the goal, falls, is
+otherwise terminated, or runs out of time.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import math
-from pathlib import Path
 import time
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 import mediapy as media
 import mjlab
@@ -21,6 +35,7 @@ import torch
 import tyro
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.tasks.registry import load_env_cfg
+from mjlab.utils.lab_api.math import quat_from_euler_xyz, quat_mul
 from mjlab.utils.torch import configure_torch_backends
 
 import supermimic.tasks
@@ -40,37 +55,150 @@ from supermimic.quad.terrain_map import (
   make_grid_xy_offsets,
 )
 
+RUNNING, REACHED, FELL, TERMINATED, TIMEOUT = 0, 1, 2, 3, 4
+OUTCOME_NAMES = {
+  RUNNING: "running",
+  REACHED: "reached",
+  FELL: "fell",
+  TERMINATED: "terminated",
+  TIMEOUT: "timeout",
+}
+
 
 @dataclass
 class EvalQuadConfig:
   checkpoint_dir: str
   """Local checkpoint directory containing ``actor.pt``, ``deploy_meta.json``, and ``policy_quad_deploy.onnx``."""
-  num_envs: int = 12
-  num_steps: int = 360
-  record_video: bool = True
-  video_path: str | None = None
+  seed: int = 0
+  """Seeds terrain generation, spawn jitter and sensor noise; keep it fixed across checkpoints."""
+  terrain_cols: tuple[int, ...] | None = None
+  """Terrain columns (terrain types) to test; default: every column of the task's grid."""
+  terrain_levels: tuple[int, ...] = (2, 3)
+  """Play-mode terrain rows to test (4 rows: difficulty = level / 3)."""
+  num_headings: int = 8
+  """Evenly spaced world headings per (column, level); spawn yaw faces the goal."""
+  heading_offset_deg: float = 0.0
+  repeats: int = 1
+  """Copies of every case, differing only in spawn jitter and sensor noise."""
+  num_envs: int | None = None
+  """Optional: cycle or truncate the case list to exactly this many envs."""
+  terrain_col: int | None = None
+  """Legacy single-column override of ``terrain_cols``."""
+  terrain_level: int | None = None
+  """Legacy single-level override of ``terrain_levels``."""
+  num_steps: int = 400
+  """Trial time limit in policy steps (50 Hz)."""
+  goal_distance_m: float = 3.6
+  """Goal distance from spawn. 3.6 m stays inside the 8 m tile and crosses all its stairs."""
+  success_radius_m: float = 0.40
   cmd_vx: float = 0.85
+  """Desired speed towards the goal (goal mode and twist goal controller), else forward velocity."""
   cmd_vy: float = 0.0
   cmd_wz: float = 0.0
-  goal_distance_m: float = 6.0
-  goal_angle_deg: float = 0.0
-  align_spawn_yaw: bool = True
-  terrain_col: int | None = None
-  terrain_level: int = 2
+  twist_goal_controller: bool = True
+  """Twist tasks: steer to the goal with ``vx = v * max(cos e, 0)``, ``wz = clip(k * e)``.
+  If False, command the fixed twist ``(cmd_vx, cmd_vy, cmd_wz)`` and report survival instead."""
+  heading_gain: float = 1.5
+  max_yaw_rate: float = 1.0
+  spawn_xy_jitter_m: float = 0.10
+  collision_margin_m: float = 0.02
+  """A body collision sphere deeper than this inside the obstacle ESDF counts as a collision."""
   noisy_camera: bool = True
   verify_onnx: bool = True
+  record_video: bool = True
+  video_path: str | None = None
+  video_env: int = 0
+  """Env whose trial is filmed."""
+  video_elevation_deg: float = -60.0
+  """Tracking-camera elevation; steep enough to see into pits (the task default -22 deg is
+  occluded by the stair blocks)."""
+  video_distance_m: float = 3.5
+  summary_path: str | None = None
+  """Defaults to ``<checkpoint_dir>/eval_summary.json``; per-env records go next to it."""
   device: str | None = None
+
+
+@dataclass(frozen=True)
+class TrialCase:
+  col: int
+  level: int
+  heading_rad: float
+
+
+def build_cases(
+  cfg: EvalQuadConfig, has_grid: bool, n_grid_cols: int
+) -> list[TrialCase]:
+  if cfg.terrain_col is not None:
+    cols: tuple[int, ...] = (cfg.terrain_col,)
+  elif cfg.terrain_cols is not None:
+    cols = tuple(cfg.terrain_cols)
+  else:
+    cols = tuple(range(n_grid_cols))
+  levels = (
+    (cfg.terrain_level,) if cfg.terrain_level is not None else tuple(cfg.terrain_levels)
+  )
+  if not has_grid:
+    cols, levels = (-1,), (-1,)
+  n_head = max(1, cfg.num_headings)
+  offset = math.radians(cfg.heading_offset_deg)
+  headings = [offset + 2.0 * math.pi * k / n_head for k in range(n_head)]
+  cases = [TrialCase(c, lv, h) for c in cols for lv in levels for h in headings]
+  cases = cases * max(1, cfg.repeats)
+  if cfg.num_envs is not None:
+    cases = [cases[i % len(cases)] for i in range(cfg.num_envs)]
+  return cases
+
+
+def reset_root_fixed_heading(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  yaw_rad: torch.Tensor,
+  xy_jitter: float,
+  z_range: tuple[float, float],
+) -> None:
+  """Reset event: spawn each env at its origin with its own fixed yaw plus a small xy jitter."""
+  robot = env.scene["robot"]
+  if env_ids is None:
+    env_ids = torch.arange(env.num_envs, device=env.device)
+  root = robot.data.default_root_state[env_ids].clone()
+  n = len(env_ids)
+  pos = root[:, :3] + env.scene.env_origins[env_ids]
+  pos[:, :2] += (torch.rand(n, 2, device=env.device) * 2.0 - 1.0) * xy_jitter
+  pos[:, 2] += torch.empty(n, device=env.device).uniform_(*z_range)
+  yaw = yaw_rad.to(env.device)[env_ids]
+  zeros = torch.zeros_like(yaw)
+  quat = quat_mul(root[:, 3:7], quat_from_euler_xyz(zeros, zeros, yaw))
+  robot.write_root_link_pose_to_sim(torch.cat([pos, quat], dim=-1), env_ids=env_ids)
+  robot.write_root_link_velocity_to_sim(root[:, 7:13], env_ids=env_ids)
+
+
+def goal_twist_cmd(
+  root_pos: torch.Tensor,
+  root_quat: torch.Tensor,
+  goal_w: torch.Tensor,
+  heading_gain: float,
+  max_yaw_rate: float,
+) -> torch.Tensor:
+  """Proportional heading controller: world goal ``[x, y, v]`` -> body twist ``[vx, 0, wz]``."""
+  u = compute_body_goal_cmd(root_pos, root_quat, goal_w)  # [ux, uy, v * arrival scale]
+  err = torch.atan2(u[:, 1], u[:, 0])
+  speed = u[:, 2]
+  vx = speed * torch.cos(err).clamp(min=0.0)
+  wz = (heading_gain * err).clamp(-max_yaw_rate, max_yaw_rate) * (speed > 0.05).float()
+  return torch.stack([vx, torch.zeros_like(vx), wz], dim=-1)
 
 
 def verify_onnx_parity(actor: AnyQuadActor, onnx_path: Path) -> float:
   """Check max absolute discrepancy between PyTorch Actor and exported ONNX."""
   import onnxruntime as ort
 
+  # Private generator: the global RNG stream must not depend on the model size.
+  gen = torch.Generator().manual_seed(1234)
   actor_cpu = actor.cpu().eval()
-  p = torch.randn(1, actor_cpu.proprio_dim)
+  p = torch.randn(1, actor_cpu.proprio_dim, generator=gen)
   c = torch.tensor([[0.85, 0.15, 0.75]])
-  h = torch.randn(1, actor_cpu.gru_hidden_dim) * 0.1
-  cam = torch.randn(1, actor_cpu.cam_scan_dim).clamp(-1.0, 1.0) * 0.3
+  h = torch.randn(1, actor_cpu.gru_hidden_dim, generator=gen) * 0.1
+  cam = torch.randn(1, actor_cpu.cam_scan_dim, generator=gen).clamp(-1.0, 1.0) * 0.3
 
   with torch.no_grad():
     pt_act, pt_h = actor_cpu(p, c, cam, h)
@@ -87,6 +215,96 @@ def verify_onnx_parity(actor: AnyQuadActor, onnx_path: Path) -> float:
       np.abs(pt_h.numpy() - ort_h).max(),
     )
   )
+
+
+def _mean(xs: list[float]) -> float | None:
+  return round(float(np.mean(xs)), 4) if xs else None
+
+
+def _quantile(xs: list[float], q: float) -> float | None:
+  return round(float(np.quantile(xs, q)), 4) if xs else None
+
+
+def aggregate(records: list[dict], goal_mode: bool) -> dict:
+  n = len(records)
+  if n == 0:
+    return {"n": 0}
+
+  def rate(pred) -> float:
+    return round(sum(1 for r in records if pred(r)) / n, 4)
+
+  clear = [r["min_clearance_m"] for r in records if r["min_clearance_m"] is not None]
+  out: dict = {
+    "n": n,
+    "fall_rate": rate(lambda r: r["outcome"] == "fell"),
+    "terminated_rate": rate(lambda r: r["outcome"] == "terminated"),
+    "collision_rate": rate(lambda r: r["collided"]),
+    "min_clearance_m": round(min(clear), 4) if clear else None,
+    "clearance_p10_m": _quantile(clear, 0.10),
+    "clearance_median_m": _quantile(clear, 0.50),
+    "mean_abs_dz_m": _mean([abs(r["dz_m"]) for r in records]),
+  }
+  if goal_mode:
+    reached = [r for r in records if r["outcome"] == "reached"]
+    out.update(
+      {
+        "success_rate": rate(lambda r: r["outcome"] == "reached"),
+        "clean_success_rate": rate(
+          lambda r: r["outcome"] == "reached" and not r["collided"]
+        ),
+        "timeout_rate": rate(lambda r: r["outcome"] == "timeout"),
+        "mean_progress_m": _mean([r["progress_m"] for r in records]),
+        "time_to_goal_s_median": _quantile([r["time_s"] for r in reached], 0.50),
+        "speed_ratio_mean": _mean([r["speed_ratio"] for r in reached]),
+        "path_efficiency_mean": _mean([r["path_efficiency"] for r in reached]),
+      }
+    )
+  else:
+    out.update(
+      {
+        "survival_rate": rate(lambda r: r["outcome"] in ("timeout", "running")),
+        "mean_xy_displacement_m": _mean([r["displacement_m"] for r in records]),
+      }
+    )
+  vel_errs = [r["vel_err_mps"] for r in records if r.get("vel_err_mps") is not None]
+  if vel_errs:
+    out["vel_err_mps_mean"] = _mean(vel_errs)
+  return out
+
+
+def print_table(groups: dict[str, dict], goal_mode: bool) -> None:
+  if goal_mode:
+    cols = [
+      ("n", "n", "{:>4}"),
+      ("succ", "success_rate", "{:>6.2f}"),
+      ("clean", "clean_success_rate", "{:>6.2f}"),
+      ("fall", "fall_rate", "{:>6.2f}"),
+      ("coll", "collision_rate", "{:>6.2f}"),
+      ("t_goal", "time_to_goal_s_median", "{:>7.2f}"),
+      ("v_ratio", "speed_ratio_mean", "{:>7.2f}"),
+      ("path_eff", "path_efficiency_mean", "{:>8.3f}"),
+      ("clr_p10", "clearance_p10_m", "{:>7.3f}"),
+      ("clr_min", "min_clearance_m", "{:>7.3f}"),
+      ("vel_err", "vel_err_mps_mean", "{:>7.3f}"),
+    ]
+  else:
+    cols = [
+      ("n", "n", "{:>4}"),
+      ("surv", "survival_rate", "{:>6.2f}"),
+      ("fall", "fall_rate", "{:>6.2f}"),
+      ("vel_err", "vel_err_mps_mean", "{:>7.3f}"),
+      ("disp", "mean_xy_displacement_m", "{:>6.2f}"),
+      ("|dz|", "mean_abs_dz_m", "{:>6.2f}"),
+    ]
+  width = max(len(k) for k in groups) + 2
+  print(" " * width + " ".join(f"{h:>{len(fmt.format(0))}}" for h, _, fmt in cols))
+  for name, agg in groups.items():
+    cells = []
+    for _, key, fmt in cols:
+      val = agg.get(key)
+      w = len(fmt.format(0))
+      cells.append(f"{'-':>{w}}" if val is None else fmt.format(val))
+    print(f"{name:<{width}}" + " ".join(cells))
 
 
 def main() -> None:
@@ -109,7 +327,9 @@ def main() -> None:
 
   run_cfg_path = ckpt_dir / "run_config.json"
   run_meta = (
-    json.loads(run_cfg_path.read_text(encoding="utf-8")) if run_cfg_path.exists() else {}
+    json.loads(run_cfg_path.read_text(encoding="utf-8"))
+    if run_cfg_path.exists()
+    else {}
   )
   runner_meta = run_meta.get("runner_cfg", {})
   deploy_meta_path = ckpt_dir / "deploy_meta.json"
@@ -133,32 +353,69 @@ def main() -> None:
   model_size: QuadModelSize = runner_meta.get(
     "model_size", deploy_meta.get("model_size", "medium")
   )
+  blind_actor = runner_meta.get("actor_perception", "camera") == "none"
+  terrain_pred_dim = int(run_meta.get("actor_terrain_pred_dim", 0))
+  # Every trial has a goal; twist tasks reach it through the heading controller.
+  goal_trials = is_goal_mode or cfg.twist_goal_controller
 
+  # ---- Environment: seeded curriculum grid, one trial case per env ----
   env_cfg = load_env_cfg(chosen_task, play=True)
-  env_cfg.scene.num_envs = cfg.num_envs
-  if cfg.align_spawn_yaw and "reset_base" in env_cfg.events:
-    pose_r = dict(env_cfg.events["reset_base"].params["pose_range"])
-    pose_r["yaw"] = (0.0, 0.0)
-    pose_r["x"] = (-0.12, 0.12)
-    pose_r["y"] = (-0.12, 0.12)
-    env_cfg.events["reset_base"].params["pose_range"] = pose_r
-  if cfg.terrain_col is not None:
+  env_cfg.seed = cfg.seed
+  gen_cfg = (
+    env_cfg.scene.terrain.terrain_generator
+    if env_cfg.scene.terrain is not None
+    else None
+  )
+  has_grid = gen_cfg is not None
+  terrain_names: list[str] = []
+  if gen_cfg is not None:
+    gen_cfg.seed = cfg.seed
+    # Curriculum layout: one column per terrain type, difficulty = row / (num_rows - 1).
+    gen_cfg.curriculum = True
     env_cfg.events.pop("randomize_terrain", None)
-    if env_cfg.scene.terrain is not None and env_cfg.scene.terrain.terrain_generator is not None:
-      env_cfg.scene.terrain.terrain_generator.curriculum = True
+    terrain_names = list(gen_cfg.sub_terrains.keys())
+
+  cases = build_cases(cfg, has_grid, len(terrain_names))
+  if gen_cfg is not None:
+    for c in cases:
+      if not (0 <= c.col < len(terrain_names) and 0 <= c.level < gen_cfg.num_rows):
+        raise ValueError(
+          f"Case (col={c.col}, level={c.level}) is outside the play-mode grid "
+          f"({gen_cfg.num_rows} rows x {len(terrain_names)} cols: {terrain_names})."
+        )
+  num_envs = len(cases)
+  env_cfg.scene.num_envs = num_envs
+  if not 0 <= cfg.video_env < num_envs:
+    raise ValueError(f"--video-env {cfg.video_env} is outside [0, {num_envs}).")
+
+  yaw_t = torch.tensor(
+    [c.heading_rad for c in cases], dtype=torch.float32, device=device
+  )
+  if "reset_base" in env_cfg.events:
+    old_term = env_cfg.events["reset_base"]
+    z_range = tuple(old_term.params.get("pose_range", {}).get("z", (0.0, 0.0)))
+    env_cfg.events["reset_base"] = replace(
+      old_term,
+      func=reset_root_fixed_heading,
+      params={"yaw_rad": yaw_t, "xy_jitter": cfg.spawn_xy_jitter_m, "z_range": z_range},
+    )
+  env_cfg.viewer.env_idx = cfg.video_env
+  env_cfg.viewer.max_extra_envs = 0  # film only the tracked trial
+  env_cfg.viewer.elevation = cfg.video_elevation_deg
+  env_cfg.viewer.distance = cfg.video_distance_m
 
   render_mode = "rgb_array" if cfg.record_video else None
   env = ManagerBasedRlEnv(cfg=env_cfg, device=device, render_mode=render_mode)
 
-  if (
-    cfg.terrain_col is not None
-    and env.scene.terrain is not None
-    and env.scene.terrain.terrain_origins is not None
-  ):
-    t_orig = env.scene.terrain.terrain_origins
-    lvl = min(max(0, cfg.terrain_level), t_orig.shape[0] - 1)
-    col = min(max(0, cfg.terrain_col), t_orig.shape[1] - 1)
-    env.scene.terrain.env_origins[:] = t_orig[lvl, col].unsqueeze(0)
+  if has_grid:
+    terrain = env.scene.terrain
+    assert terrain is not None and terrain.terrain_origins is not None
+    t_orig = terrain.terrain_origins
+    rows = torch.tensor(
+      [c.level for c in cases], dtype=torch.long, device=t_orig.device
+    )
+    cols = torch.tensor([c.col for c in cases], dtype=torch.long, device=t_orig.device)
+    terrain.env_origins[:] = t_orig[rows, cols].to(terrain.env_origins.device)
 
   terrain_map = DifferentiableTerrainMap.from_mj_model(
     mj_model=env.sim.mj_model,
@@ -183,28 +440,29 @@ def main() -> None:
 
   ray_lut: CameraRayOcclusionLUT | None = None
   spatial_cam_chw: tuple[int, int, int] | None = None
-  if is_stairs and use_spatial:
+  if blind_actor or not is_stairs:
+    cam_offsets = torch.zeros((0, 2), device=device)
+    cam_grid_shape = (0, 0)
+    cam_dim = 0
+  elif use_spatial:
     cam_offsets, cam_grid_shape = make_grid_xy_offsets(
       spec.spatial_cam_grid_size,
       spec.spatial_cam_grid_resolution,
       spec.spatial_cam_grid_offset,
       device=device,
     )
-    ray_lut = CameraRayOcclusionLUT(cam_offsets, cam_grid_shape, spec.head_cam_lever_m).to(
-      device
-    )
+    ray_lut = CameraRayOcclusionLUT(
+      cam_offsets, cam_grid_shape, spec.head_cam_lever_m
+    ).to(device)
     spatial_cam_chw = (3, cam_grid_shape[0], cam_grid_shape[1])
     cam_dim = 3 * int(cam_offsets.shape[0])
-  elif is_stairs:
+  else:
     cam_offsets, cam_grid_shape = make_grid_xy_offsets(
       spec.cam_grid_size, spec.cam_grid_resolution, spec.cam_grid_offset, device=device
     )
     cam_dim = int(cam_offsets.shape[0])
-  else:
-    cam_offsets = torch.zeros((0, 2), device=device)
-    cam_grid_shape = (0, 0)
-    cam_dim = 0
 
+  # ---- Actor ----
   actor: AnyQuadActor
   if use_spatial:
     actor = SpatialPerceptiveActor(
@@ -214,6 +472,7 @@ def main() -> None:
       action_dim=env.action_manager.total_action_dim,
       spatial_cam_chw=spatial_cam_chw,
       model_size=model_size,
+      terrain_pred_dim=terrain_pred_dim,
     )
   else:
     gru_dim = int(runner_meta.get("actor_gru_dim", 256))
@@ -229,49 +488,67 @@ def main() -> None:
       mlp_hidden_dims=mlp_dims,
     )
   actor.load_state_dict(torch.load(ckpt_dir / "actor.pt", map_location="cpu"))
-  actor_params_m = round(sum(p.numel() for p in actor.parameters()) / 1e6, 3)
+  deploy_params = getattr(actor, "deploy_parameters", None)
+  n_params = (
+    deploy_params()
+    if callable(deploy_params)
+    else sum(p.numel() for p in actor.parameters())
+  )
+  actor_params_m = round(n_params / 1e6, 3)
 
   onnx_path = ckpt_dir / "policy_quad_deploy.onnx"
   max_onnx_diff = None
   if cfg.verify_onnx and onnx_path.exists():
     max_onnx_diff = verify_onnx_parity(actor, onnx_path)
-    print(f"[INFO] ONNX parity verified ({onnx_path.name}): max_abs_diff = {max_onnx_diff:.2e}")
+    print(
+      f"[INFO] ONNX parity verified ({onnx_path.name}): max_abs_diff = {max_onnx_diff:.2e}"
+    )
 
   actor = actor.to(device).eval()
 
-  obs, _ = env.reset()
+  # ---- Trials ----
+  # Re-seed right before the reset so that spawns and noise do not depend on what ran above
+  # (model construction consumes a model-size-dependent amount of RNG).
+  obs, _ = env.reset(seed=cfg.seed)
   start_pos = robot.data.root_link_pos_w.clone()
-  h = torch.zeros((cfg.num_envs, actor.gru_hidden_dim), device=device)
+  h = torch.zeros((num_envs, actor.gru_hidden_dim), device=device)
 
-  goal_ang = math.radians(cfg.goal_angle_deg)
-  goal_dir_w = torch.tensor(
-    [math.cos(goal_ang), math.sin(goal_ang)], device=device, dtype=torch.float32
-  )
-  fixed_goal_w = torch.zeros((cfg.num_envs, 3), device=device, dtype=torch.float32)
-  fixed_goal_w[:, 0] = start_pos[:, 0] + cfg.goal_distance_m * math.cos(goal_ang)
-  fixed_goal_w[:, 1] = start_pos[:, 1] + cfg.goal_distance_m * math.sin(goal_ang)
-  fixed_goal_w[:, 2] = cfg.cmd_vx
-
+  goal_w = torch.zeros((num_envs, 3), device=device, dtype=torch.float32)
+  goal_w[:, 0] = start_pos[:, 0] + cfg.goal_distance_m * torch.cos(yaw_t)
+  goal_w[:, 1] = start_pos[:, 1] + cfg.goal_distance_m * torch.sin(yaw_t)
+  goal_w[:, 2] = cfg.cmd_vx
   fixed_twist_cmd = torch.tensor(
     [[cfg.cmd_vx, cfg.cmd_vy, cfg.cmd_wz]], device=device, dtype=torch.float32
-  ).expand(cfg.num_envs, 3)
+  ).expand(num_envs, 3)
 
   cmd_term = env.command_manager.get_term("twist")
   if is_goal_mode and isinstance(cmd_term, LocalGoalCommand):
-    cmd_term.goal_w[:] = fixed_goal_w
+    cmd_term.goal_w[:] = goal_w
     cmd_term.chain_waypoints[:] = False
 
-  spheres = torch.tensor(spec.body_collision_spheres_xyr, device=device, dtype=torch.float32)
+  term_mgr = env.termination_manager
+  has_fell_term = "fell_over" in term_mgr.active_terms
+
+  spheres = torch.tensor(
+    spec.body_collision_spheres_xyr, device=device, dtype=torch.float32
+  )
   sphere_ox = spheres[:, 0].unsqueeze(0)
   sphere_oy = spheres[:, 1].unsqueeze(0)
   sphere_r = spheres[:, 2].unsqueeze(0)
 
+  outcome = torch.full((num_envs,), RUNNING, dtype=torch.long, device=device)
+  end_step = torch.zeros(num_envs, dtype=torch.long, device=device)
+  last_pos = start_pos.clone()
+  path_len = torch.zeros(num_envs, device=device)
+  min_clear = torch.full((num_envs,), float("inf"), device=device)
+  collided = torch.zeros(num_envs, dtype=torch.bool, device=device)
+  vel_err_sum = torch.zeros(num_envs, device=device)
+  vel_err_cnt = torch.zeros(num_envs, device=device)
+  vel_err_warmup = 40
+
   frames: list[np.ndarray] = []
-  vel_errors: list[float] = []
-  min_obs_clear_m = float("inf")
-  obs_contact_steps = 0
-  falls = 0
   infer_times_ms: list[float] = []
+  steps_run = 0
 
   with torch.inference_mode():
     for step_idx in range(cfg.num_steps):
@@ -280,7 +557,9 @@ def main() -> None:
       root_pos = full_state[:, :3]
       root_quat = full_state[:, 3:7]
 
-      if is_stairs and use_spatial and ray_lut is not None:
+      if cam_dim == 0:
+        cam_scan = proprio.new_zeros((num_envs, 0))
+      elif ray_lut is not None:
         cam_scan = terrain_map.query_spatial_cam_map(
           root_pos,
           root_quat,
@@ -290,21 +569,23 @@ def main() -> None:
           nominal_base_height=spec.nominal_base_height,
           corrupt=cfg.noisy_camera,
         )
-      elif is_stairs:
+      else:
         clean_cam = terrain_map.query_yaw_grid(root_pos, root_quat, cam_offsets)
         cam_scan = (
           corrupt_head_camera_scan(clean_cam, cam_grid_shape, terrain_map.max_distance)
           if cfg.noisy_camera
           else clean_cam
         )
-      else:
-        cam_scan = proprio.new_zeros((cfg.num_envs, 0))
 
       if is_goal_mode:
         if isinstance(cmd_term, LocalGoalCommand):
-          cmd_term.goal_w[:] = fixed_goal_w
+          cmd_term.goal_w[:] = goal_w
           cmd_term._sync_derived_commands()
-        cmd_in = compute_body_goal_cmd(root_pos, root_quat, fixed_goal_w)
+        cmd_in = compute_body_goal_cmd(root_pos, root_quat, goal_w)
+      elif goal_trials:
+        cmd_in = goal_twist_cmd(
+          root_pos, root_quat, goal_w, cfg.heading_gain, cfg.max_yaw_rate
+        )
       else:
         cmd_in = fixed_twist_cmd
 
@@ -315,36 +596,59 @@ def main() -> None:
       infer_times_ms.append((time.perf_counter() - t0) * 1000.0)
 
       obs, _, terminated, truncated, _ = env.step(actions)
-      falls += int(terminated.sum().item())
-      dones = (terminated | truncated).bool()
-      if dones.any():
-        rst_ids = dones.nonzero(as_tuple=False).squeeze(-1)
-        new_pos = robot.data.root_link_pos_w[rst_ids]
-        fixed_goal_w[rst_ids, 0] = new_pos[:, 0] + cfg.goal_distance_m * math.cos(goal_ang)
-        fixed_goal_w[rst_ids, 1] = new_pos[:, 1] + cfg.goal_distance_m * math.sin(goal_ang)
-      h = torch.where(dones.unsqueeze(-1), torch.zeros_like(h), h)
+      steps_run = step_idx + 1
+      terminated = terminated.bool()
+      truncated = truncated.bool()
+
+      # Envs that ended this step were already auto-reset: their post-step state is a respawn.
+      active = outcome == RUNNING
+      fell_term = (
+        term_mgr.get_term("fell_over").bool()
+        if has_fell_term
+        else torch.zeros_like(terminated)
+      )
+      fell_now = active & fell_term
+      term_now = active & terminated & ~fell_now
+      trunc_now = active & truncated & ~terminated
+      outcome[fell_now] = FELL
+      outcome[term_now] = TERMINATED
+      outcome[trunc_now] = TIMEOUT
+      ended = fell_now | term_now | trunc_now
+      end_step[ended] = steps_run
+      alive = active & ~ended
+
+      pos = robot.data.root_link_pos_w
+      seg = torch.norm(pos[:, :2] - last_pos[:, :2], dim=-1)
+      path_len += torch.where(alive, seg, torch.zeros_like(seg))
+      last_pos = torch.where(alive.unsqueeze(-1), pos, last_pos)
 
       if terrain_map.has_obstacles:
-        p_now = robot.data.root_link_pos_w
         q_now = robot.data.root_link_quat_w
         qw, qx, qy, qz = q_now.unbind(-1)
-        yaw_now = torch.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+        yaw_now = torch.atan2(
+          2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)
+        )
         cy, sy = torch.cos(yaw_now).unsqueeze(-1), torch.sin(yaw_now).unsqueeze(-1)
-        sx = p_now[:, 0:1] + cy * sphere_ox - sy * sphere_oy
-        sy_w = p_now[:, 1:2] + sy * sphere_ox + cy * sphere_oy
+        sx = pos[:, 0:1] + cy * sphere_ox - sy * sphere_oy
+        sy_w = pos[:, 1:2] + sy * sphere_ox + cy * sphere_oy
         s_esdf = terrain_map.query_esdf(torch.stack([sx, sy_w], dim=-1)) - sphere_r
-        step_min = float(s_esdf.min().item())
-        min_obs_clear_m = min(min_obs_clear_m, step_min)
-        obs_contact_steps += int((s_esdf.min(dim=-1).values < -0.02).sum().item())
+        env_min = s_esdf.min(dim=-1).values
+        min_clear = torch.where(alive, torch.minimum(min_clear, env_min), min_clear)
+        collided |= alive & (env_min < -cfg.collision_margin_m)
 
-      if is_goal_mode:
-        v_w = robot.data.root_link_lin_vel_w[:, :2]
-        v_proj = (v_w * goal_dir_w.unsqueeze(0)).sum(dim=-1)
-        rmse = float((v_proj - cfg.cmd_vx).abs().mean().item())
-      else:
+      if not is_goal_mode and step_idx >= vel_err_warmup:
+        # Body-frame tracking error of the twist actually commanded this step.
         v_b = robot.data.root_link_lin_vel_b[:, :2]
-        rmse = torch.sqrt(((v_b - fixed_twist_cmd[:, :2]) ** 2).sum(dim=-1)).mean().item()
-      vel_errors.append(rmse)
+        err = torch.norm(v_b - cmd_in[:, :2], dim=-1)
+        vel_err_sum += torch.where(alive, err, torch.zeros_like(err))
+        vel_err_cnt += alive.float()
+      if goal_trials:
+        dist = torch.norm(goal_w[:, :2] - pos[:, :2], dim=-1)
+        reached = alive & (dist < cfg.success_radius_m)
+        outcome[reached] = REACHED
+        end_step[reached] = steps_run
+
+      h = torch.where((terminated | truncated).unsqueeze(-1), torch.zeros_like(h), h)
 
       if cfg.record_video and step_idx % 2 == 0:
         frame = env.render()
@@ -352,38 +656,120 @@ def main() -> None:
           rgb = frame[0] if isinstance(frame, np.ndarray) and frame.ndim == 4 else frame
           frames.append(np.asarray(rgb, dtype=np.uint8))
 
-  end_pos = robot.data.root_link_pos_w
-  delta_xy = end_pos[:, :2] - start_pos[:, :2]
-  disp_xy = torch.norm(delta_xy, dim=-1).mean().item()
-  goal_prog = (delta_xy * goal_dir_w.unsqueeze(0)).sum(dim=-1).mean().item()
-  delta_z = (end_pos[:, 2] - start_pos[:, 2]).abs().max().item()
+      if goal_trials and not bool((outcome == RUNNING).any()):
+        break
+
+  still_running = outcome == RUNNING
+  outcome[still_running] = TIMEOUT
+  end_step[still_running] = steps_run
+
+  # ---- Per-env records ----
+  dt = env.step_dt
+  disp = torch.norm(last_pos[:, :2] - start_pos[:, :2], dim=-1)
+  progress = cfg.goal_distance_m - torch.norm(goal_w[:, :2] - last_pos[:, :2], dim=-1)
+  dz = last_pos[:, 2] - start_pos[:, 2]
+  records: list[dict] = []
+  for i, case in enumerate(cases):
+    t_s = float(end_step[i].item()) * dt
+    out_name = OUTCOME_NAMES[int(outcome[i].item())]
+    p_len = float(path_len[i].item())
+    clr = float(min_clear[i].item())
+    rec = {
+      "env_id": i,
+      "terrain": terrain_names[case.col] if has_grid else "plane",
+      "col": case.col,
+      "level": case.level,
+      "heading_deg": round(math.degrees(case.heading_rad), 1),
+      "outcome": out_name,
+      "time_s": round(t_s, 3),
+      "displacement_m": round(float(disp[i].item()), 3),
+      "path_length_m": round(p_len, 3),
+      "dz_m": round(float(dz[i].item()), 3),
+      "min_clearance_m": round(clr, 4) if math.isfinite(clr) else None,
+      "collided": bool(collided[i].item()),
+    }
+    if goal_trials:
+      prog = float(progress[i].item())
+      rec["progress_m"] = round(prog, 3)
+      rec["speed_ratio"] = round(prog / max(t_s, 1e-6) / max(cfg.cmd_vx, 1e-6), 4)
+      rec["path_efficiency"] = round(float(disp[i].item()) / max(p_len, 1e-6), 4)
+    if not is_goal_mode:
+      cnt = float(vel_err_cnt[i].item())
+      rec["vel_err_mps"] = (
+        round(float(vel_err_sum[i].item()) / cnt, 4) if cnt > 0 else None
+      )
+    records.append(rec)
+
+  by_terrain: dict[str, dict] = {}
+  by_terrain_level: dict[str, dict] = {}
+  if has_grid:
+    for col in sorted({c.col for c in cases}):
+      name = terrain_names[col]
+      by_terrain[name] = aggregate([r for r in records if r["col"] == col], goal_trials)
+      for lv in sorted({c.level for c in cases}):
+        sub = [r for r in records if r["col"] == col and r["level"] == lv]
+        if sub:
+          by_terrain_level[f"{name}@L{lv}"] = aggregate(sub, goal_trials)
+  overall = aggregate(records, goal_trials)
 
   summary = {
     "task_id": chosen_task,
     "checkpoint_dir": str(ckpt_dir),
     "model_size": getattr(actor, "model_size", "legacy_v1"),
     "actor_params_millions": actor_params_m,
-    "num_envs": cfg.num_envs,
-    "num_steps": cfg.num_steps,
-    "command_mode": "local_goal_direction" if is_goal_mode else "body_twist",
-    "target_speed_mps": cfg.cmd_vx,
-    "mean_goal_progress_m": round(goal_prog, 3),
-    "mean_xy_displacement_m": round(disp_xy, 3),
-    "max_altitude_change_m": round(delta_z, 3),
-    "mean_speed_tracking_err_mps": round(float(np.mean(vel_errors[40:] or vel_errors)), 4),
-    "min_obstacle_clearance_m": (
-      round(min_obs_clear_m, 3) if math.isfinite(min_obs_clear_m) else None
+    "eval_protocol": {
+      "seed": cfg.seed,
+      "num_envs": num_envs,
+      "terrain_cols": sorted({c.col for c in cases}),
+      "terrain_levels": sorted({c.level for c in cases}),
+      "num_headings": cfg.num_headings,
+      "repeats": cfg.repeats,
+      "num_steps": cfg.num_steps,
+      "steps_run": steps_run,
+      "control_dt_s": dt,
+      "command_mode": (
+        "local_goal_direction"
+        if is_goal_mode
+        else ("body_twist_goal_controller" if goal_trials else "body_twist_fixed")
+      ),
+      "actor_perception": "none" if blind_actor else "camera",
+      "desired_speed_mps": cfg.cmd_vx,
+      "goal_distance_m": cfg.goal_distance_m if goal_trials else None,
+      "success_radius_m": cfg.success_radius_m if goal_trials else None,
+      "collision_margin_m": cfg.collision_margin_m,
+      "noisy_camera": cfg.noisy_camera,
+    },
+    "overall": overall,
+    "by_terrain": by_terrain,
+    "by_terrain_level": by_terrain_level,
+    "onnx_max_abs_diff": float(f"{max_onnx_diff:.2e}")
+    if max_onnx_diff is not None
+    else None,
+    "median_actor_infer_ms_batch": round(
+      float(np.median(infer_times_ms[10:] or infer_times_ms)), 3
     ),
-    "obstacle_penetration_env_steps": obs_contact_steps,
-    "total_fall_resets": falls,
-    "onnx_max_abs_diff": float(f"{max_onnx_diff:.2e}") if max_onnx_diff is not None else None,
-    "median_actor_infer_ms": round(float(np.median(infer_times_ms[10:] or infer_times_ms)), 3),
   }
-  print("[INFO] Evaluation Summary:\n" + json.dumps(summary, indent=2))
-  (ckpt_dir / "eval_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+  print(
+    f"[INFO] {chosen_task} | {summary['model_size']} ({actor_params_m}M) | seed={cfg.seed}"
+  )
+  print_table({"ALL": overall, **by_terrain, **by_terrain_level}, goal_trials)
+
+  summary_path = (
+    Path(cfg.summary_path) if cfg.summary_path else ckpt_dir / "eval_summary.json"
+  )
+  summary_path.parent.mkdir(parents=True, exist_ok=True)
+  summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+  per_env_path = summary_path.with_name(summary_path.stem + "_per_env.jsonl")
+  per_env_path.write_text(
+    "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+  )
+  print(f"[INFO] Wrote {summary_path} and {per_env_path}")
 
   if cfg.record_video and frames:
-    out_mp4 = Path(cfg.video_path) if cfg.video_path else (ckpt_dir / "eval_rollout.mp4")
+    out_mp4 = (
+      Path(cfg.video_path) if cfg.video_path else (ckpt_dir / "eval_rollout.mp4")
+    )
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     fps = int(round(1.0 / (env.step_dt * 2)))
     media.write_video(str(out_mp4), frames, fps=max(15, fps))

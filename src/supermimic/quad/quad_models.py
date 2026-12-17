@@ -598,7 +598,10 @@ class SpatialPerceptiveActor(nn.Module):
     action_dim: int,
     spatial_cam_chw: tuple[int, int, int] | None = None,
     model_size: QuadModelSize = "medium",
+    terrain_pred_dim: int = 0,
   ) -> None:
+    """``terrain_pred_dim > 0`` adds a training-only head that predicts the privileged local
+    height map from the GRU state (auxiliary loss); it is not part of ``forward`` or the ONNX."""
     super().__init__()
     preset = MODEL_SIZE_PRESETS[model_size]
     self.model_size = model_size
@@ -607,6 +610,7 @@ class SpatialPerceptiveActor(nn.Module):
     self.cam_scan_dim = cam_scan_dim
     self.action_dim = action_dim
     self.spatial_cam_chw = spatial_cam_chw
+    self.terrain_pred_dim = terrain_pred_dim
 
     self.proprio_normalizer = _CudaGraphNormalization(proprio_dim)
     self.cmd_normalizer = _CudaGraphNormalization(cmd_dim)
@@ -658,6 +662,21 @@ class SpatialPerceptiveActor(nn.Module):
       preset.actor_mlp_dims,
       output_dim=action_dim,
     )
+    self.terrain_head: nn.Sequential | None = (
+      build_mlp(self.gru_hidden_dim, (256,), output_dim=terrain_pred_dim)
+      if terrain_pred_dim > 0
+      else None
+    )
+
+  def predict_terrain(self, h: torch.Tensor) -> torch.Tensor:
+    """Predict the local height map ``[B, terrain_pred_dim]`` from the packed GRU state."""
+    assert self.terrain_head is not None, "Actor was built without a terrain prediction head."
+    return self.terrain_head(h)
+
+  def deploy_parameters(self) -> int:
+    """Parameter count of the deployed graph (excludes the training-only terrain head)."""
+    head = sum(p.numel() for p in self.terrain_head.parameters()) if self.terrain_head else 0
+    return sum(p.numel() for p in self.parameters()) - head
 
   def forward(
     self,

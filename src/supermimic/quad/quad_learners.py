@@ -149,6 +149,9 @@ class QuadPolicyLearnerCfg:
   survival_masking: bool = True
   beta2: float = 0.95
   grad_clip_value: float = 0.2
+  terrain_pred_weight: float = 0.0
+  """Weight of the auxiliary loss that trains the actor's GRU state to predict the privileged
+  local height map (MSE in 0.1 m units, imagined steps). 0 disables the terrain head."""
 
 
 class QuadActorCriticLearner:
@@ -224,6 +227,9 @@ class QuadActorCriticLearner:
     ret: torch.Tensor | float = 0.0
     survival: torch.Tensor | float = 1.0
     rollout: list[TensorDict] = []
+    use_terrain = cfg.terrain_pred_weight > 0.0
+    terrain_sq_err: list[torch.Tensor] = []
+    terrain_var: list[torch.Tensor] = []
 
     for t in range(cfg.horizon):
       with torch.autocast("cuda", torch.bfloat16, enabled=obs.is_cuda):
@@ -232,6 +238,12 @@ class QuadActorCriticLearner:
         )
         actions = actions.float()
         h = next_h.float()
+      if use_terrain:
+        # The state after consuming obs t predicts the height map around the robot at t.
+        target = obs["terrain_target"].detach()
+        pred = self.actor.predict_terrain(h)
+        terrain_sq_err.append((pred - target).pow(2).mean())
+        terrain_var.append(target.var(dim=0).mean().detach())
       next_obs, reward, term_prob = self.wm_env.step(actions)
       step = {"critic": obs["critic"], "reward": reward, "done": term_prob}
       rollout.append(TensorDict(step, batch_size=reward.shape).detach())
@@ -246,6 +258,12 @@ class QuadActorCriticLearner:
     ret = ret + (cfg.gamma**cfg.horizon) * v_last * alive
 
     loss_actor = (-ret).mean()
+    terrain_logs: dict[str, torch.Tensor] = {}
+    if use_terrain:
+      terrain_mse = torch.stack(terrain_sq_err).mean()
+      loss_actor = loss_actor + cfg.terrain_pred_weight * terrain_mse
+      r2 = 1.0 - terrain_mse.detach() / torch.stack(terrain_var).mean().clamp(min=1e-6)
+      terrain_logs = {"terrain_pred_mse": terrain_mse.detach(), "terrain_pred_r2": r2}
     grad_norm = _optimize_step(
       self.actor_optimizers, loss_actor, self.actor_params, 1.0, cfg.grad_clip_value
     )
@@ -279,4 +297,5 @@ class QuadActorCriticLearner:
       "return": ret.mean().detach(),
       "grad_norm": grad_norm.detach(),
       "value_function": torch.stack(c_losses).mean(),
+      **terrain_logs,
     }

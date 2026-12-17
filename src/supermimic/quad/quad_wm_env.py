@@ -73,8 +73,15 @@ class QuadWorldModelEnv:
     use_spatial_perception: bool = True,
     reward_cfg: QuadRewardCfg = QuadRewardCfg(),
     termination_softness: float = 0.06,
+    actor_uses_cam: bool = True,
+    terrain_target: bool = False,
     device: str = "cuda:0",
   ) -> None:
+    """``actor_uses_cam=False`` gives a blind actor: imagined observations carry an empty
+    ``cam_scan`` while the world model and critic keep the privileged terrain map.
+    ``terrain_target=True`` adds ``obs["terrain_target"]``: the privileged local height map
+    ``(surface_z - base_z + nominal_base_height) / 0.1`` on the world-model grid, used to
+    supervise the actor's terrain prediction head."""
     self.dynamics = dynamics
     self.representation = representation
     self.terrain_map = terrain_map
@@ -83,6 +90,10 @@ class QuadWorldModelEnv:
     self.is_stairs = is_stairs
     self.is_goal_mode = is_goal_mode
     self.use_spatial_perception = use_spatial_perception and is_stairs
+    self.actor_uses_cam = actor_uses_cam
+    if terrain_target and not self.use_spatial_perception:
+      raise ValueError("terrain_target needs a stairs/avoid task with the spatial world-model map.")
+    self.terrain_target = terrain_target
     self.rcfg = reward_cfg
     self.termination_softness = termination_softness
     self.dt = representation.dt
@@ -150,6 +161,10 @@ class QuadWorldModelEnv:
       self.wm_scan_dim = 0
       self.cam_scan_dim = 0
       self.target_clearance = spec.target_swing_clearance_flat
+    if not actor_uses_cam:
+      self.cam_scan_dim = 0
+      self.spatial_cam_chw = None
+    self.terrain_target_dim = int(self.wm_offsets.shape[0]) if terrain_target else 0
 
     extra_goal = reward_cfg.goal_progress_weight * 1.3 if is_goal_mode else 0.0
     self.max_step_reward = self.dt * (
@@ -173,6 +188,8 @@ class QuadWorldModelEnv:
     root_pos, root_quat = aux_state[:, :3], aux_state[:, 3:7]
     if self.use_spatial_perception and self.ray_lut is not None:
       wm_scan = self.terrain_map.query_wm_spatial_map(root_pos, root_quat, self.wm_offsets)
+      if not self.actor_uses_cam:
+        return wm_scan, aux_state.new_zeros((b, 0))
       cam_scan = self.terrain_map.query_spatial_cam_map(
         root_pos,
         root_quat,
@@ -185,6 +202,8 @@ class QuadWorldModelEnv:
       return wm_scan, cam_scan
 
     wm_scan = self.terrain_map.query_yaw_grid(root_pos, root_quat, self.wm_offsets)
+    if not self.actor_uses_cam:
+      return wm_scan, aux_state.new_zeros((b, 0))
     clean_cam = self.terrain_map.query_yaw_grid(root_pos, root_quat, self.cam_offsets)
     cam_scan = (
       corrupt_head_camera_scan(clean_cam, self.cam_grid_shape, self.terrain_map.max_distance)
@@ -244,16 +263,21 @@ class QuadWorldModelEnv:
     if self.is_stairs:
       critic_parts.append(self.wm_scan)
     critic = torch.cat(critic_parts, dim=-1)
-    return TensorDict(
-      {
-        "proprio": proprio,
-        "cmd": self.cmd,
-        "cam_scan": self.cam_scan,
-        "critic": critic,
-      },
-      batch_size=[self.rep_state.shape[0]],
-      device=self.rep_state.device,
-    )
+    obs = {
+      "proprio": proprio,
+      "cmd": self.cmd,
+      "cam_scan": self.cam_scan,
+      "critic": critic,
+    }
+    if self.terrain_target:
+      obs["terrain_target"] = self.terrain_target_from_wm_scan(self.wm_scan)
+    return TensorDict(obs, batch_size=[self.rep_state.shape[0]], device=self.rep_state.device)
+
+  def terrain_target_from_wm_scan(self, wm_scan: torch.Tensor) -> torch.Tensor:
+    """Height map target in 0.1 m units, 0 on flat ground at nominal base height."""
+    elev_rel = wm_scan[:, : self.terrain_target_dim]  # (surface_z - base_z) / 1.5
+    target = (elev_rel * 1.5 + self.spec.nominal_base_height) / 0.1
+    return target.clamp(-10.0, 10.0)
 
   def step(
     self, actions: torch.Tensor
