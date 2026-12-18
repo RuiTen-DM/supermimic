@@ -370,3 +370,58 @@ def test_camera_fault_model_and_gated_actor() -> None:
   h = torch.zeros(2, actor.gru_hidden_dim)
   actions, h_out = actor(torch.randn(2, 42), torch.randn(2, 3), clean, h)
   assert actions.shape == (2, 12) and h_out.shape == h.shape
+
+
+def test_attention_qkv_split_matches_5d_view_and_has_no_gather(tmp_path: Path) -> None:
+  """q / k / v come from a channel split (TensorRT 10.3 on the Orin miscompiles the 5D view +
+  index form); the values must equal the old view(b, n, 3, H, Dh)[:, :, i] layout, and the
+  exported graph must not contain Gather on the attention path."""
+  import onnx
+
+  from supermimic.quad.quad_exporter import export_actor_onnx_file
+  from supermimic.quad.quad_models import (
+    ProprioSpatialCrossAttention,
+    _SpatialTransformerBlock2d,
+  )
+
+  torch.manual_seed(0)
+  blk = _SpatialTransformerBlock2d(40, num_heads=8).eval()
+  x = torch.randn(2, 30, 40)
+  b, n, d = x.shape
+  qkv = blk.qkv(blk.norm1(x)).view(b, n, 3, blk.num_heads, blk.head_dim)
+  q, k, v = (qkv[:, :, i].transpose(1, 2) for i in range(3))
+  attn = torch.softmax((q @ k.transpose(-2, -1)) * blk.scale, dim=-1)
+  ref = x + blk.proj((attn @ v).transpose(1, 2).reshape(b, n, d))
+  ref = ref + blk.fc2(blk.act(blk.fc1(blk.norm2(ref))))
+  torch.testing.assert_close(blk(x), ref)
+
+  xa = ProprioSpatialCrossAttention(
+    cond_dim=12, token_dim=40, num_queries=2, num_heads=4, out_dim=16
+  ).eval()
+  cond, tok = torch.randn(2, 12), torch.randn(2, 30, 40)
+  kv = xa.kv_proj(tok).view(2, 30, 2, 4, 10)
+  q = xa.q_norm(xa.q_gen(cond).view(2, 2, 40))
+  qh = q.view(2, 2, 4, 10).transpose(1, 2)
+  k, v = kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2)
+  a = torch.softmax((qh @ k.transpose(-2, -1)) * xa.scale, dim=-1)
+  q = q + xa.attn_proj((a @ v).transpose(1, 2).reshape(2, 2, 40))
+  q = q + xa.ffn2(xa.act(xa.ffn1(xa.ffn_norm(q))))
+  ref = xa.act(xa.out_norm(xa.out_proj(q.reshape(2, 80))))
+  torch.testing.assert_close(xa(cond, tok), ref)
+
+  actor = SpatialPerceptiveActor(
+    proprio_dim=42,
+    cmd_dim=3,
+    cam_scan_dim=1440,
+    action_dim=12,
+    spatial_cam_chw=(3, 20, 24),
+    model_size="small",
+  )
+  path = tmp_path / "actor.onnx"
+  export_actor_onnx_file(actor, path)
+  ops = {node.op_type for node in onnx.load(str(path)).graph.node}
+  assert "Gather" not in ops or all(
+    "blocks" not in node.name and "cross_attn" not in node.name
+    for node in onnx.load(str(path)).graph.node
+    if node.op_type == "Gather"
+  )

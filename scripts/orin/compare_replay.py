@@ -22,7 +22,7 @@ def main():
   ap.add_argument("trt_out", nargs="+")
   args = ap.parse_args()
 
-  rec = np.load(args.inputs)
+  rec = dict(np.load(args.inputs))
   sess = ort.InferenceSession(args.onnx, providers=["CPUExecutionProvider"])
   names = [i.name for i in sess.get_inputs()]
   h = rec["h0"].reshape(1, -1).astype(np.float32)

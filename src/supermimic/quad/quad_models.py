@@ -325,10 +325,13 @@ class _SpatialTransformerBlock2d(nn.Module):
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     b, n, d = x.shape
-    qkv = self.qkv(self.norm1(x)).view(b, n, 3, self.num_heads, self.head_dim)
-    q = qkv[:, :, 0].transpose(1, 2)
-    k = qkv[:, :, 1].transpose(1, 2)
-    v = qkv[:, :, 2].transpose(1, 2)
+    # Split q / k / v along the channel axis (same values as view(b, n, 3, H, Dh)[:, :, i]).
+    # The 5D view + index form exports as Reshape -> Gather, which TensorRT 10.3 (JetPack 6,
+    # Orin) fuses into a wrong result; Split + 4D Reshape builds correctly.
+    q, k, v = (
+      t.reshape(b, n, self.num_heads, self.head_dim).transpose(1, 2)
+      for t in self.qkv(self.norm1(x)).split(d, dim=-1)
+    )
     attn = torch.softmax((q @ k.transpose(-2, -1)) * self.scale, dim=-1).to(dtype=v.dtype)
     ctx = (attn @ v).transpose(1, 2).reshape(b, n, d)
     x = x + self.proj(ctx)
@@ -442,9 +445,11 @@ class ProprioSpatialCrossAttention(nn.Module):
   def forward(self, cond: torch.Tensor, spatial_tokens: torch.Tensor) -> torch.Tensor:
     b, n_tok, _ = spatial_tokens.shape
     q = self.q_norm(self.q_gen(cond).view(b, self.num_queries, self.token_dim))
-    kv = self.kv_proj(spatial_tokens).view(b, n_tok, 2, self.num_heads, self.head_dim)
-    k = kv[:, :, 0].transpose(1, 2)  # [B, H, N, Dh]
-    v = kv[:, :, 1].transpose(1, 2)  # [B, H, N, Dh]
+    # [B, H, N, Dh] each; split instead of a 5D view + index (see _SpatialTransformerBlock2d).
+    k, v = (
+      t.reshape(b, n_tok, self.num_heads, self.head_dim).transpose(1, 2)
+      for t in self.kv_proj(spatial_tokens).split(self.token_dim, dim=-1)
+    )
     qh = q.view(b, self.num_queries, self.num_heads, self.head_dim).transpose(1, 2)  # [B, H, Q, Dh]
 
     scores = (qh @ k.transpose(-2, -1)) * self.scale

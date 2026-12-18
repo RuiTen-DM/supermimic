@@ -27,7 +27,9 @@ class _FlatQuadOnnxWrapper(nn.Module):
   def forward(
     self, proprio: torch.Tensor, cmd: torch.Tensor, h_in: torch.Tensor
   ) -> tuple[torch.Tensor, torch.Tensor]:
-    empty_cam = torch.zeros((proprio.shape[0], 0), dtype=proprio.dtype, device=proprio.device)
+    empty_cam = torch.zeros(
+      (proprio.shape[0], 0), dtype=proprio.dtype, device=proprio.device
+    )
     return self.actor(proprio, cmd, empty_cam, h_in)
 
 
@@ -48,23 +50,9 @@ class _PerceptiveQuadOnnxWrapper(nn.Module):
     return self.actor(proprio, cmd, cam_scan, h_in)
 
 
-def export_quad_actor_onnx(
-  actor: AnyQuadActor,
-  env: ManagerBasedRlEnv,
-  spec: QuadRobotSpec,
-  out_dir: Path | str,
-  run_name: str,
-  is_goal_mode: bool = False,
-) -> list[str]:
-  """Export ``policy_quad_deploy.onnx`` plus self-contained ``deploy_meta.json``.
-
-  Targets NVIDIA Jetson Orin Nano 8GB (TensorRT FP16/INT8 via ``trtexec`` or ``onnxruntime-gpu``).
-  """
-  out_path = Path(out_dir)
-  out_path.mkdir(parents=True, exist_ok=True)
+def export_actor_onnx_file(actor: AnyQuadActor, onnx_file: Path | str) -> list[str]:
+  """Write the deploy ONNX graph of ``actor`` (batch 1, opset 18) and return its input names."""
   actor_cpu = copy.deepcopy(actor).cpu().eval()
-
-  onnx_file = out_path / "policy_quad_deploy.onnx"
   p_dummy = torch.zeros(1, actor_cpu.proprio_dim)
   c_dummy = torch.zeros(1, actor_cpu.cmd_dim)
   h_dummy = torch.zeros(1, actor_cpu.gru_hidden_dim)
@@ -90,6 +78,27 @@ def export_quad_actor_onnx(
     dynamic_axes={},
     dynamo=False,
   )
+  return in_names
+
+
+def export_quad_actor_onnx(
+  actor: AnyQuadActor,
+  env: ManagerBasedRlEnv,
+  spec: QuadRobotSpec,
+  out_dir: Path | str,
+  run_name: str,
+  is_goal_mode: bool = False,
+) -> list[str]:
+  """Export ``policy_quad_deploy.onnx`` plus self-contained ``deploy_meta.json``.
+
+  Targets NVIDIA Jetson Orin Nano 8GB (TensorRT FP16/INT8 via ``trtexec`` or ``onnxruntime-gpu``).
+  """
+  out_path = Path(out_dir)
+  out_path.mkdir(parents=True, exist_ok=True)
+  actor_cpu = copy.deepcopy(actor).cpu().eval()
+
+  onnx_file = out_path / "policy_quad_deploy.onnx"
+  in_names = export_actor_onnx_file(actor_cpu, onnx_file)
 
   robot = env.scene["robot"]
   scale, offset = extract_action_scale_offset(env)

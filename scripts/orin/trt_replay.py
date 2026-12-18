@@ -53,7 +53,8 @@ def main():
     engine = trt.Runtime(logger).deserialize_cuda_engine(f.read())
   ctx = engine.create_execution_context()
 
-  rec = np.load(args.inputs)
+  # Load every array once: indexing an NpzFile re-reads the array from the archive each time.
+  rec = dict(np.load(args.inputs))
   host, dev = {}, {}
   for i in range(engine.num_io_tensors):
     name = engine.get_tensor_name(i)

@@ -44,6 +44,7 @@ supermimic/
 │   │   ├── train_quad.py                  # CLI trainer for all 9 quadruped tasks
 │   │   ├── eval_quad.py                   # WandB-free evaluator: ONNX parity + ESDF clearance + EGL .mp4 rollout
 │   │   ├── probe_curriculum.py            # Runs a checkpoint in the training env and records P(promote / demote | terrain, level)
+│   │   ├── reexport_onnx.py               # Re-exports a run's policy_quad_deploy.onnx from actor.pt (no simulator) and checks parity
 │   │   ├── benchmark_model_sizes.py       # S/M/L/XL ONNX export parity & batch=1 latency benchmarker
 │   │   ├── plot_local_report.py           # Zero-dependency standalone HTML report + multi-video viewer
 │   │   └── train.py                       # Auto-routes SuperMimic-Quad-* tasks to train_quad.py
@@ -83,7 +84,7 @@ All 4 presets share the exact same ONNX input/output contract `(proprio [1,42], 
 | **`large`** | **`10.677 M`** | `4` spatial blocks (`D=256`), `6` queries | `3 × 512` (`1536D`) | `13.46 M` | `40.74 MB` / `20.37 MB` | `1.359 ms` | `2026-12-16_16-06-23` (2500) | `84%` [79, 88] / `3%` | `4%` (`17%` in 15 s) |
 | **`xl`** *(Teacher Ceiling)* | **`24.637 M`** | `5` spatial blocks (`D=384`), `8` queries | `3 × 704` (`2112D`) | `21.49 M` | `93.96 MB` / `46.98 MB` | `1.130 ms` | `2026-12-17_11-18-11` (4000) | `90%` [86, 93] / `2%` | `21%` (`42%` in 15 s, `46%` falls) |
 
-Notes: dynamics sizes are from each run's `run_config.json`; latency is ONNX Runtime CUDA on the L40S, **not** Orin Nano (TensorRT FP16 on-device latency has not been measured yet). Eval columns come from the seeded suite in §4 (3 seeds × 80 trials, 95% Wilson interval in brackets); see §6 for the per-terrain breakdown. Training budgets differ (S/L 2500 iters, M/XL 4000), so L vs M is confounded. The earlier "Stairs+Pillars Speed Err / Falls" column came from the old single-tile eval and was dropped.
+Notes: dynamics sizes are from each run's `run_config.json`; latency is ONNX Runtime CUDA on the L40S, **not** Orin Nano. On the Orin Nano with TensorRT 10.3 FP16 the GPU compute medians are S 0.34, M 0.61, L 0.99 and XL 1.32 ms; see §4 "Deploy and Benchmark on the Jetson Orin Nano". Eval columns come from the seeded suite in §4 (3 seeds × 80 trials, 95% Wilson interval in brackets); see §6 for the per-terrain breakdown. Training budgets differ (S/L 2500 iters, M/XL 4000), so L vs M is confounded. The earlier "Stairs+Pillars Speed Err / Falls" column came from the old single-tile eval and was dropped.
 
 ### Upgraded 3-Channel `6 cm` Spatial Perception & Differentiable ESDF Obstacle Avoidance
 1. **3-Channel Spatial Map (`[3, 20, 24]` = `1440D`)**:
@@ -156,6 +157,46 @@ Applied by `train_quad.py` before the env is built and saved in `run_config.json
 - `max-step-height H`: raises the step-height cap of the pit and steep-stair columns for training only.
 
 Training-curriculum stairs: row `k` of 8 has difficulty `k / 7`. Pit steps are `0.03 + k/7 × 0.14 m` (L0 3 cm … L4 11 cm, L5 13 cm, L6 15 cm, L7 17 cm); steep-stair steps start at 6 cm, `0.06 + k/7 × 0.11 m` (L7 17 cm). Eval play mode has 4 rows (difficulty `k / 3`), so pit L2 ≈ 12 cm, steep L2 ≈ 13 cm, and L3 = 17 cm for both. With `max-step-height 0.20` the top training row is 20 cm for both columns (pit `0.03 + k/7 × 0.17`, 17 cm at about L6).
+
+### Deploy and Benchmark on the Jetson Orin Nano
+Tested on an Orin Nano 8GB developer kit (Super): JetPack 6 (L4T R36.5), TensorRT 10.3, power mode MAXN_SUPER. The navcore/tinynav stack was running on the device during the tests.
+
+**Re-export older camera checkpoints first.** ONNX files exported before 2026-12-18 16:00 split q / k / v in the attention layers with a 5D `view` plus index (ONNX `Reshape` → `Gather`). TensorRT 10.3 builds that graph without error but computes wrong actions: on the first step the error was 0.5 for the medium camera actor and 2.5 for the large one, against actions of about ±4. FP16 and FP32 engines were equally wrong, and no builder optimization level fixed it. Blind actors were not affected.
+- The model code now splits along the channel axis. The values are the same, so weights and training are unchanged.
+- `reexport_onnx.py` rewrites a run's ONNX from `actor.pt` and checks the result against PyTorch and the previous file.
+- All camera runs in `remote_logs/checkpoints/` and on the server (`logs/` and the archive) were re-exported on 2026-12-18. Runs trained with the new code export the fixed graph directly.
+```bash
+.venv/bin/python src/supermimic/scripts/reexport_onnx.py <run dir> [<run dir> ...]
+```
+
+Benchmark and parity check (`scripts/orin/`, needs only JetPack's TensorRT Python bindings and numpy on the device):
+```bash
+# 1. Record real actor inputs of one trial, e.g. a 17 cm pit climb (env 0 = L3, heading 0)
+MUJOCO_GL=egl .venv/bin/python src/supermimic/scripts/eval_quad.py SuperMimic-Quad-Stairs-Go2 --checkpoint-dir <run> \
+  --seed 0 --terrain-cols 2, --terrain-levels 3, --num-steps 750 --verify-onnx False --record-video False \
+  --video-env 0 --record-inputs-path <work>/inputs/<label>.npz
+# 2. <work>/models/<label>/policy_quad_deploy.onnx + scripts/orin/{bench_orin.sh,trt_replay.py} -> device, then on the device:
+FP32_LABELS="<label>" bash bench_orin.sh <work>      # trtexec build + 15 s benchmark + recurrent replay
+# 3. Back on the workstation: TensorRT actions vs ONNX Runtime over the whole replay
+.venv/bin/python scripts/orin/compare_replay.py <run>/policy_quad_deploy.onnx <work>/inputs/<label>.npz <work>/results/replay_<label>_fp16.npz
+```
+
+Results (batch 1). GPU compute and host latency come from `trtexec`. The loop step is one Python control step in `trt_replay.py`: copy the inputs to the device, run the engine, copy the actions back, and feed `h_out` into `h_in`. The parity column is the largest action difference to ONNX Runtime FP32 over the recorded 17 cm pit climb (299–398 steps, GRU state fed back); the actions span about ±4.
+
+| Model | Actor params | GPU compute median / p99 (ms) | Host latency median (ms) | Loop step median / p99 (ms) | FP16 engine | Max action diff (mean) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Stairs camera medium, recommended (`2026-12-18_11-58-43`), FP16 | 3.55 M | 0.61 / 0.62 | 0.63 | 0.84 / 1.07 | 7.8 MB | 8.8e-3 (9.5e-4) |
+| same, FP32 (TF32 allowed) | | 0.66 / 0.67 | 0.68 | 0.87 / 1.08 | 14.3 MB | 2.6e-3 (4.6e-5) |
+| Stairs camera medium, fallback (`2026-12-17_23-30-42`), FP16 | 3.55 M | 0.61 / 0.62 | 0.63 | 0.84 / 1.04 | 7.8 MB | 6.1e-3 (9.4e-4) |
+| Stairs camera large (`2026-12-18_01-02-35`), FP16 | 10.68 M | 0.99 / 0.99 | 1.01 | 1.23 / 1.56 | 21.6 MB | 2.4e-2 (1.5e-3) |
+| Stairs blind medium (`2026-12-17_16-57-33`), FP16 | 1.99 M | 0.27 / 0.28 | 0.30 | – | 7.8 MB | – |
+| Avoid small / medium / large / xl, FP16 | 0.84 / 3.50 / 10.68 / 24.64 M | 0.34 / 0.61 / 0.99 / 1.32 | 0.36 / 0.63 / 1.01 / 1.34 | – | 2.3 / 14.0 / 21.6 / 48.4 MB | – |
+
+- At 50 Hz (20 ms per step) every model fits easily. The recommended medium camera actor takes under 1.1 ms per step at p99, including the copies.
+- FP16 is only about 8 % faster than FP32 here, because batch-1 latency is dominated by kernel launches, not arithmetic; it halves the engine size. With the GRU state fed back, the FP16 error does not grow over a 300–400-step climb: the largest difference in the last 50 steps matches the first 50.
+- The Avoid single-step parity was checked as well (FP16, at most 1.8e-3).
+- The replay is open loop: recorded inputs, not a closed loop on the robot.
+- Capturing the engine in a CUDA graph cut execute + sync from 0.70 to 0.45 ms in a quick test. The loop is already far inside the budget, so it is not used.
 
 ### Probe the Training Curriculum of a Checkpoint
 ```bash
@@ -738,11 +779,18 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   - Calibrate the fault model against the real Go2 elevation map, then check the chosen policy against the measured faults.
   - To also get a strong blind fallback, train more seeds of the head-0.03 recipe or of camGFdrop and look for a seed that is good on both axes. No seed so far is: camGFdrop s4 is 21 % with the camera off, and the best fallback seeds climb 17 cm slowly.
 
+### 2026-12-18 — Orin Nano TensorRT test (first on-device run)
+- Device: Orin Nano 8GB Super dev kit, JetPack 6 (R36.5), TensorRT 10.3, MAXN_SUPER. Tables and commands: §4 "Deploy and Benchmark on the Jetson Orin Nano".
+- First run: every camera actor gave wrong actions under TensorRT (step-0 error 0.5–2.5; FP16 and FP32 alike). Marking intermediate tensors as outputs located it: TensorRT fused the attention q / k / v split, a 5D `Reshape` followed by `Gather`, into a wrong result. Splitting along the channel axis builds correctly. The fix gives the same values in PyTorch and ONNX Runtime, so no retraining was needed; all camera ONNX files were re-exported.
+- After the fix, the recommended medium camera actor runs one 50 Hz control step in 0.84 ms (median) / 1.07 ms (p99) from Python, of which 0.61 ms is GPU compute. Over a recorded 17 cm pit climb its FP16 actions stay within 8.8e-3 of FP32 ONNX Runtime with the GRU state fed back.
+- Not done yet: closed-loop test on the robot, and checking the onboard elevation map against the training fault model.
+
 ### 2026-12-18 — Round 6 (running): more seeds to find one policy that climbs 17 cm and also walks without the camera
 - Why: no Round 5 seed is good on both. camGFdrop s4 climbs the 17 cm pit (24 / 24 with 15 s) but manages the 12 cm pit with the camera off in only 21 %. The seeds with the best camera-off fallback (camGFdrop s2 83 %, camGFT003drop s4 79 %) climb 17 cm slowly. Seed-to-seed spread is larger than the recipe difference, so more seeds of both recipes are the cheapest way to look for one.
 - Queue (started 15:09, same server runner, camera jobs alone, about 46 min per job including eval), interleaved: `r6_camGFdrop_D_s{5,6,7,8}` and `r6_camGFT003drop_D_s{5,6,7,8}`. Same arguments as the Round 5 runs except `--env.seed`.
 - Each run gets the seeded suite, the 15 s pit test and the local camera robustness eval. Candidates then get held-out eval seeds 3–5 (suite, 15 s pit, and camera off).
 - Target, on eval seeds 0–2: 17 cm pit with 15 s at least 16 / 24, 12 cm pit with the camera off at least 20 / 24, and with the map 8 cm low at least 20 / 24.
+- 15:45: the server code was updated to the TensorRT-safe q / k / v split (§4 "Deploy and Benchmark on the Jetson Orin Nano"). The split gives the same values, so training is unaffected. `r6_camGFdrop_D_s5` was already running and exported the old graph; it was re-exported on the server at 15:56, with the other camera runs.
 
 ### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
 The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.
