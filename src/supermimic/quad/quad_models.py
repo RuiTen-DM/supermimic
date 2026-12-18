@@ -599,9 +599,13 @@ class SpatialPerceptiveActor(nn.Module):
     spatial_cam_chw: tuple[int, int, int] | None = None,
     model_size: QuadModelSize = "medium",
     terrain_pred_dim: int = 0,
+    gated_fusion: bool = False,
   ) -> None:
     """``terrain_pred_dim > 0`` adds a training-only head that predicts the privileged local
-    height map from the GRU state (auxiliary loss); it is not part of ``forward`` or the ONNX."""
+    height map from the GRU state (auxiliary loss); it is not part of ``forward`` or the ONNX.
+    ``gated_fusion`` multiplies the camera embedding fed to the action decoder by a sigmoid gate
+    computed from the GRU output (the attentional gate of Miki et al. 2022), so the recurrent
+    belief can discount a camera map that disagrees with what the legs feel."""
     super().__init__()
     preset = MODEL_SIZE_PRESETS[model_size]
     self.model_size = model_size
@@ -662,6 +666,9 @@ class SpatialPerceptiveActor(nn.Module):
       preset.actor_mlp_dims,
       output_dim=action_dim,
     )
+    self.cam_gate: nn.Sequential | None = None
+    if gated_fusion and self.cross_attn is not None:
+      self.cam_gate = build_mlp(preset.gru_hidden_dim, (64, 64), output_dim=preset.attn_out_dim)
     self.terrain_head: nn.Sequential | None = (
       build_mlp(self.gru_hidden_dim, (256,), output_dim=terrain_pred_dim)
       if terrain_pred_dim > 0
@@ -689,6 +696,7 @@ class SpatialPerceptiveActor(nn.Module):
     c_n = self.cmd_normalizer(cmd)
     cond = torch.cat([p_n, c_n], dim=-1)
 
+    cam_emb: torch.Tensor | None = None
     if self.spatial_encoder is not None and self.cross_attn is not None:
       tokens = self.spatial_encoder(cam_scan)
       cam_emb = self.cross_attn(cond, tokens)
@@ -700,6 +708,9 @@ class SpatialPerceptiveActor(nn.Module):
       feat = cond
 
     top_h, next_h = self.gru_stack(feat, h)
+    if self.cam_gate is not None and cam_emb is not None:
+      gate = torch.sigmoid(self.cam_gate(top_h))
+      feat = torch.cat([cond, gate * cam_emb], dim=-1)
     raw_action = self.decoder(torch.cat([top_h, feat], dim=-1))
     action = 4.0 * torch.tanh(raw_action / 4.0)
     return action, next_h

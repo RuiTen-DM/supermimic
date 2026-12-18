@@ -16,6 +16,8 @@ supermimic/
 │   ├── run_multisize_avoid_suite.sh       # End-to-end S/M/L/XL benchmark + avoidance training & eval suite
 │   ├── run_stairs_blind_medium.sh         # Round 2: blind medium stair gait (+/- terrain head) train & seeded eval
 │   ├── run_stairs_blind_round3.sh         # Round 3: 4 x 12k-iter blind medium runs ({no head, head@0.03} x 2 seeds, MAX_PARALLEL=3) + eval
+│   ├── eval_camera_robustness.sh          # Camera-actor robustness eval: pit + steep under camera off / map offset / noise / shift
+│   ├── campaign_queue.sh                  # Server job queue: train queued Stairs-Go2 jobs under a GPU-memory check, then eval + 15 s pit test + curriculum probe
 │   └── run_xl_train.sh                    # Full 4000-iteration XL (24.64M) L40S training script
 ├── nav_sim/                               # [NEW] Real-time interactive MuJoCo Studio Go2 navigation arena
 │   ├── messages.py                        # Sim <-> Viewer snapshots (waypoints, WASD teleop, camera 3-ch telemetry)
@@ -34,11 +36,13 @@ supermimic/
 │   │   ├── quad_wm_env.py                 # QuadWorldModelEnv (ESDF obstacle barrier + tangent-flow bypass + stair FK)
 │   │   ├── quad_learners.py               # QuadWorldModelLearner & QuadActorCriticLearner (R2D2 GRU burn-in)
 │   │   ├── quad_exporter.py               # Self-contained ONNX + deploy_meta.json exporter for Orin Nano TensorRT
-│   │   ├── env_cfgs.py                    # MuJoCo Warp flat, continuous-stair, and obstacle-avoidance env factories
+│   │   ├── env_cfgs.py                    # MuJoCo Warp flat, continuous-stair, and obstacle-avoidance env factories + training-only overrides
+│   │   ├── curriculum.py                  # Terrain curriculum with tunable demotion threshold and graduation rule
 │   │   └── quad_runner.py                 # QuadSuperMimicRunner (--runner.model-size {small,medium,large,xl})
 │   ├── scripts/
 │   │   ├── train_quad.py                  # CLI trainer for all 9 quadruped tasks
 │   │   ├── eval_quad.py                   # WandB-free evaluator: ONNX parity + ESDF clearance + EGL .mp4 rollout
+│   │   ├── probe_curriculum.py            # Runs a checkpoint in the training env and records P(promote / demote | terrain, level)
 │   │   ├── benchmark_model_sizes.py       # S/M/L/XL ONNX export parity & batch=1 latency benchmarker
 │   │   ├── plot_local_report.py           # Zero-dependency standalone HTML report + multi-video viewer
 │   │   └── train.py                       # Auto-routes SuperMimic-Quad-* tasks to train_quad.py
@@ -119,6 +123,46 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python src/supermimic/scripts/train_quad.py Sup
   --runner.max-iterations 4000 --runner.archive-dir /root/gpufree-share/supermimic_quad/checkpoints
 ```
 Stairs-task terrain names are misleading: `stairs_up_moderate` / `stairs_up_steep` are pyramids with the spawn on top (the robot descends first), `stairs_down_inv` is a pit (the robot ascends first).
+
+### Train the Recommended Robust Camera Stair Policy (Round 4 result)
+Medium camera actor, config D (training env overrides below), gated camera fusion, per-episode map faults and camera dropout, no terrain head. About 39 min on the L40S, alone on the GPU (it needs about 30 GB). See §6 "Round 4 summary" for why.
+```bash
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python src/supermimic/scripts/train_quad.py SuperMimic-Quad-Stairs-Go2 \
+  --num-envs 2048 --runner.max-iterations 12000 --runner.model-size medium --runner.actor-perception camera \
+  --runner.train-env.cmd-lin-vel-x -0.5,1.0 --runner.train-env.cmd-rel-forward-envs 0.4 \
+  --runner.train-env.demote-fraction 0.3 --runner.train-env.top-keep 3 \
+  --runner.train-env.terrain-proportions 0.1,0.2,0.35,0.15,0.1,0.1 \
+  --runner.actor-gated-fusion True --runner.cam-fault-probs 0.3,0.1 --runner.cam-dropout-prob 0.2 \
+  --runner.run-name go2_stairs_cam_robust --runner.logger-backend swanlab \
+  --runner.archive-dir /root/gpufree-share/supermimic_quad/checkpoints
+```
+- `--runner.cam-fault-probs OFFSET,NOISY`: share of episodes with a shifted / offset map (`cam_fault_z_m` 0.10, `cam_fault_xy_m` 0.06) and with a noisy map (`cam_fault_noise_m` 0.08 plus 5 % outliers).
+- `--runner.cam-dropout-prob P`: share of episodes with a blank map, so the policy also walks without the camera.
+- `--runner.actor-gated-fusion True`: `sigmoid(MLP(GRU output))` gate on the camera embedding.
+- `--runner.policy.terrain-pred-weight W`: on a camera actor, `W > 0` strengthens the blind fallback but costs 17 cm ascent.
+- None of these change the ONNX inputs. Check a camera checkpoint with `scripts/eval_camera_robustness.sh <run dir>`.
+
+### Training-Only Env Overrides (`--runner.train-env.*`, Stairs / Flat tasks)
+Applied by `train_quad.py` before the env is built and saved in `run_config.json` (`runner_cfg.train_env`); evaluation always uses the task's play config. Defaults change nothing.
+- `cmd-lin-vel-x LO,HI`: forward-velocity command range. It replaces the `command_vel` curriculum, whose first stage sets `(-1.0, 1.0)`. Its later stages start at 120k env steps, and the runner takes one env step per iteration, so they are never reached.
+- `cmd-rel-forward-envs P`: share of command segments that walk straight forward (default 0.2).
+- `demote-fraction F`: demote when an env walked less than `F` × its commanded distance (mjlab: 0.5). Promotion is unchanged: walk more than `min(0.8 × commanded, 4 m)`.
+- `top-keep K`: an env promoted past the top row goes to one of the `K` hardest rows. The mjlab default sends it to a random row, so a policy that always promotes sits at a mean level of only 4.67 / 7.
+- `terrain-proportions a,b,...`: spawn share per column, in sub-terrain order (Stairs: flat, stairs_up_moderate, stairs_down_inv, stairs_up_steep, slopes, rough). Envs never change column during a run.
+- `max-step-height H`: raises the step-height cap of the pit and steep-stair columns for training only.
+
+Training-curriculum stairs: row `k` of 8 has difficulty `k / 7`, so pit and steep steps are `0.03 + k/7 × 0.14 m` (L0 3 cm … L4 11 cm, L5 13 cm, L6 15 cm, L7 17 cm). Eval play mode has 4 rows, so eval L2 ≈ 12 cm and L3 = 17 cm.
+
+### Probe the Training Curriculum of a Checkpoint
+```bash
+.venv/bin/python src/supermimic/scripts/probe_curriculum.py SuperMimic-Quad-Stairs-Go2 \
+  --checkpoint-dir logs/SuperMimic-Quad-Stairs-Go2/<TIMESTAMP> --terrain-cols 2,3 \
+  --num-envs 1024 --num-steps 3000 --out <dir>/probe_curriculum
+```
+Spreads envs evenly over (column × level) cells, keeps them there, runs the training command distribution, and records each episode's promote / demote decision, walked and commanded distance, climb, fall, and command direction. It prints P(up), P(down), fall rate and P(up) for forward / backward commands per cell. Only `SpatialPerceptiveActor` checkpoints are supported; the v1 GRU checkpoint `2026-12-16_11-31-27` is not.
+
+### Server Job Queue (`scripts/campaign_queue.sh`)
+Each line of `/root/gpufree-data/campaign/queue.txt` is `name|min_free_gb|train_quad.py args`; lines can be appended while it runs. Up to `MAX_PARALLEL` (3) jobs run at once, and a job starts only when the GPU has `min_free_gb` free. Each job trains, then runs the seeded suite (seeds 0–2), a 15 s pit test (`pit15s_seed*.json`) and the curriculum probe (`probe_curriculum.json`) in its run dir. It retries twice after a CUDA OOM. State is in `campaign/state/`, the log in `campaign/queue.log`; `touch campaign/STOP` stops it after the running jobs.
 
 ### Evaluate a Checkpoint (seeded multi-terrain trial suite)
 Every env runs one trial from a fixed grid of cases: terrain columns × play-mode levels × headings (Avoid default `5 × {2,3} × 8 = 80` envs; Stairs `6 × {2,3} × 8 = 96`). Terrain, spawns, goals and sensor noise depend only on `--seed`, so different checkpoints face identical scenarios. Avoid play-mode columns: `0 pillars`, `1 chicane_blocks`, `2 stairs_with_pillars` (descent), `3 inv_stairs_with_pillars` (ascent out of a pit), `4 clean_stairs` (descent). Stairs columns: `0 flat`, `1 stairs_up_moderate` (descent), `2 stairs_down_inv` (pit ascent), `3 stairs_up_steep` (descent), `4 slopes`, `5 rough`. Play mode has 4 rows, so `level 3` = difficulty 1.0. Velocity-command tasks reach the same goals through a heading controller (`vx = v·max(cos e, 0)`, `wz = clip(1.5 e, ±1)`; disable with `--twist-goal-controller False`) and also report `vel_err_mps_mean`; blind actors are detected from `run_config.json`. Videos use a steep tracking camera (`--video-elevation-deg -60 --video-distance-m 3.5`), because the task's default -22° view is blocked by stair blocks inside pits. A trial ends on reaching the goal (`3.6 m`, radius `0.4 m`), a fall, another termination, or the time limit (`--num-steps 400` = 8 s).
@@ -258,9 +302,311 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   1. Training 3× longer helped. Three of the four runs reach 91–94 % overall (Round 2: 82–86 %). Pit ascent at L2 (about 12 cm steps) is solved by three runs (96–100 %), and steep-descent falls dropped.
   2. The two notp seeds differ a lot: 81 vs 94 % overall, pit L2 42 vs 100 %, steep L3 58 vs 83 %. notp_s1 mostly fails on diagonal approaches to the pit. The confidence intervals above cover eval noise only, not seed-to-seed variance, and two seeds per arm cannot measure that variance.
   3. With the terrain head (weight 0.03) both seeds were consistent: at least 96 % on steep descent and pit L2, and no falls. But neither tp seed climbs out of the L3 pit (0–4 % even with 15 s). In the videos they climb 2–3 of the 17 cm steps and then stall in place until the time limit. notp_s2 is the only run that climbs the L3 pit: 42 % in 8 s and 62 % in 15 s, slowly (median 7.1 s). So the head seems to make the gait more reliable at difficulties seen in training, but it did not help with 17 cm steps. With two seeds per arm this is a tendency, not a firm result.
-  4. The curriculum plateaued. Mean terrain level peaked at about 5.1 / 7 near iter 8000 and settled at about 4.5 by 12000. The pit level ended at 4.6–4.7 / 7 in all four runs, which is pit steps of about 12 cm (0.03 + 0.66 × 0.14 m), the same as play L2. Training never reaches 17 cm steps, and more iterations alone are unlikely to change that. The promotion rule (`terrain_levels_vel` in mjlab) demotes an env that walks less than half its commanded distance, and commands go up to 1.8 m/s forward, so slow but successful climbs may count as failures. This is a hypothesis; it has not been checked.
+  4. The curriculum reached its equilibrium, which is low for the pit. Mean terrain level peaked at about 5.1 / 7 near iter 8000 and settled at about 4.5 by 12000; the pit level ended at 4.6–4.7 / 7. The curriculum probe below shows what that means: pit promotion collapses above 11 cm, so pit envs spend only 6–38 % of their time on 15–17 cm rows and 0–8 % on 17 cm. (Corrected 2026-12-17: an earlier version of this entry said training never reaches 17 cm. That was based on the mean level alone. A policy that always promotes would also show a mean of 4.67, because mjlab sends envs that pass the top row to a random row.)
   5. The terrain head's fit got worse as the terrain got harder: R² 0.5–0.64 early, 0.18–0.21 at the end (MSE 3.1–3.7 in (0.1 m)² units, RMSE about 18–19 cm).
   6. Longer-trained policies walk slower: speed ratio 0.87–0.92 vs 0.95 in Round 2.
 - 15 s pit re-test command (per run, seeds 0–2): `eval_quad.py SuperMimic-Quad-Stairs-Go2 --checkpoint-dir <run> --seed <s> --terrain-cols 2, --terrain-levels 2,3 --num-steps 750 --verify-onnx False`. Results and videos (`<run>_pit_L3_h0_15s.mp4`, seed 0 env 8 = L3 heading 0) are in `remote_logs/round3_pit15s/` (server: `/root/gpufree-data/round3_pit15s/`). The env count differs from the 8 s suite, so spawns differ too.
 - Current best blind Stairs checkpoint: `2026-12-17_16-57-33` (notp_s2), the only one that climbs 17 cm steps. tp003_s2 (`2026-12-17_18-09-00`) is the most reliable up to 12 cm.
 
+### 2026-12-17 — Curriculum probe of the Round 2/3 blind checkpoints
+- Question: why does pit ascent stop improving? Is the pit curriculum stuck, and what makes promotion fail?
+- Method: `probe_curriculum.py` on the five blind medium checkpoints, pit and steep columns, all 8 training rows, 1024 envs × 3000 steps (about 192 episodes per cell), training command distribution, levels held fixed. Data: `remote_logs/probe_curriculum/<run>.{json,jsonl,log}`.
+- Pit (`stairs_down_inv`) P(promote) per training row (step height):
+
+| Run | L3 (9 cm) | L4 (11 cm) | L5 (13 cm) | L6 (15 cm) | L7 (17 cm) | L5 / L6 / L7, forward commands | L5 / L6 / L7, backward commands |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| R3 notp_s1 | 0.64 | 0.45 | 0.22 | 0.10 | 0.05 | 0.26 / 0.11 / 0.00 | 0.29 / 0.12 / 0.00 |
+| R3 notp_s2 | 0.76 | 0.64 | 0.43 | 0.23 | 0.09 | 0.79 / 0.52 / 0.23 | 0.25 / 0.14 / 0.04 |
+| R3 tp003_s1 | 0.74 | 0.59 | 0.37 | 0.14 | 0.04 | 0.74 / 0.28 / 0.02 | 0.08 / 0.02 / 0.08 |
+| R3 tp003_s2 | 0.74 | 0.60 | 0.26 | 0.05 | 0.02 | 0.41 / 0.07 / 0.02 | 0.08 / 0.03 / 0.02 |
+| R2 notp | 0.70 | 0.43 | 0.18 | 0.02 | 0.02 | 0.30 / 0.02 / 0.00 | 0.10 / 0.02 / 0.00 |
+
+- Findings:
+  1. Pit promotion collapses above 11 cm, so the pit curriculum settles around L4–L5 (11–13 cm). The stationary distribution implied by these rates (including mjlab's rule that an env passing the top row goes to a random row) has a mean of 4.3–5.2. That matches the logged pit levels (4.6–4.7), so the probe reproduces training.
+  2. Pit envs spend 6–38 % of their time on 15–17 cm rows and 0–8 % on 17 cm. notp_s2 has the most (38 %), and it is also the only run that climbs the eval L3 pit.
+  3. Backward commands are a large part of the failures. Training samples `vx ∈ (−1, 1)`, so over a third of command segments walk backward. On 13–15 cm pit steps, backward episodes promote far less often than forward ones (for notp_s2 at L5: 0.25 vs 0.79). Deployment only needs forward climbing.
+  4. Steep descent at 17 cm (L7): P(promote) is 0.63–0.74 with 19–29 % falls for the Round 3 runs, and 0.42 with 71 % falls for Round 2 notp.
+- Consequence for training: push more pit experience onto 13–17 cm steps and stop spending it on backward climbs. These are the Round 4 changes below.
+
+### 2026-12-17/18 — Round 4: curriculum / command fixes and perception variants (overnight campaign, 19:09–08:52)
+- Server job queue `scripts/campaign_queue.sh`, queue file `/root/gpufree-data/campaign/queue.txt`, job logs `/root/gpufree-data/campaign/logs/`. All jobs use 2048 envs and 12000 iters, and medium actors unless marked large (`L`) or longer (`24k`). Each is evaluated with the seeded suite, the 15 s pit test and the curriculum probe.
+- Config `D` = `B` + `C`:
+  - `B` (commands): `--runner.train-env.cmd-lin-vel-x -0.5,1.0 --runner.train-env.cmd-rel-forward-envs 0.4`;
+  - `C` (curriculum): `--runner.train-env.demote-fraction 0.3 --runner.train-env.top-keep 3 --runner.train-env.terrain-proportions 0.1,0.2,0.35,0.15,0.1,0.1` (pit share 0.25 → 0.35).
+- Queue (as of 20:40; edited while running, see `campaign/queue.log`): `r4_blind_D_s{1,2}`, `r4_blind_B_s1` (commands only), `r4_cam_D_s{1,2}` (camera actor), `r4_blind_DL1_s{1,2}` and `r4_blind_DL2_s1` (stair-edge swing clearance, below), `r4_tp01_D_s1`, `r4_tp003_D_s1` (terrain head 0.1 / 0.03), `r4_blindL_D_s1` (large blind actor), the camera variants below, `r4_camL_D_s1` (large camera actor), `r4_camDrop_D_s1` (camera + dropout 0.2), `r4_cam_D_24k_s1` (24000 iters), `r4_camGFdrop_D_s{1,2}` (gate + faults + dropout, no head), `r4_camL_D_s2`, `r4_camGFT003drop_D_s1` (as camGFTdrop with head weight 0.03). `r4_blind_C_s1` and `r4_blind_E_s1` (training step cap 0.20 m) were dropped after the first results.
+- New reward option (commit `78832a8`):
+  - `--runner.rewards.swing-clearance-target-stairs` overrides the stair swing-clearance target (Go2: 0.10 m).
+  - `--runner.rewards.swing-clearance-lookahead-m` makes a swinging foot also clear the terrain that far ahead of it along its horizontal velocity, so the penalty sees a riser before the foot is over it.
+  - L1 = 0.12 m target / 0.06 m lookahead; L2 = 0.15 m / 0.10 m.
+- New camera-actor option (commit `713c4f0`): `--runner.cam-dropout-prob P` blanks the camera map (every cell reads as occluded) in a share P of episodes, so one policy walks with or without the camera. `eval_quad.py --camera-off True` evaluates a camera actor blind.
+- GPU memory: camera medium runs need about 30 GB at peak (policy BPTT through the spatial encoder) and then hold about 43 GB in PyTorch's cache. The first attempt of `r4_cam_D_s1` hit a CUDA OOM next to two blind runs, so camera jobs now need 32 GB free and train alone (about 37 min). Probes that run while a camera job holds the GPU hit a Warp OOM (`r4_blind_D_s2`, `r4_blind_B_s1`, `r4_cam_D_s{1,2}`, `r4_blind_DL2_s1`, `r4_camL_D_s1`); the first five were rerun at 02:40 while only the large camera run was training (about 3 min each), and the remaining camera runs at the end of the campaign (08:44–08:52).
+- First results (pooled eval seeds 0–2, n = 288 per run; pit 15 s n = 24 per level):
+
+| Run | Overall | Falls | Steep L2 / L3 | Pit L2 / L3, 8 s | Pit L2 / L3, 15 s | Speed ratio | Pit level at end / share on top 2 rows |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| R3 notp_s1 | 81 [76, 85] | 5 % | 79 / 58 | 42 / 0 | 42 / 21 | 0.87 | 4.6 / – |
+| R3 notp_s2 | 94 [90, 96] | 1 % | 100 / 83 | 100 / 42 | 100 / 62 | 0.88 | 4.7 / – |
+| r4_blind_D_s1 (`2026-12-17_19-12-49`) | 90 [86, 93] | 1 % | 92 / 96 | 96 / 0 | 100 / 33 | 0.87 | 4.6 / 16 % |
+| r4_blind_D_s2 (`2026-12-17_19-15-21`) | 87 [82, 90] | 3 % | 92 / 75 | 75 / 4 | 100 / 0 | 0.93 | 4.8 / 24 % |
+| r4_blind_B_s1 (`2026-12-17_19-17-55`) | 89 [85, 92] | 2 % | 100 / 71 | 92 / 4 | 92 / 17 | 0.86 | 4.2 / – |
+
+  - The curriculum and command changes did not change pit ascent at 17 cm: 0–33 % with 15 s, the same range as Round 3.
+  - With top-keep, the steep-descent column now spends 81 % of the time on its two hardest rows, but the pit only 16–24 %. Pit promotion itself stays rare above 11 cm, so the limit looks like climbing ability, not the curriculum rule.
+- Camera actor (`r4_cam_D_s{1,2}`, `2026-12-17_20-20-56` / `2026-12-17_21-00-27`, same config D):
+
+| Run | Overall | Falls | Steep L2 / L3 | Pit L2 / L3, 8 s | Pit L2 / L3, 15 s | Speed ratio |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| r4_cam_D_s1 | 95 [92, 97] | 0 % | 100 / 100 | 100 / 46 | 100 / 50 | 0.90 |
+| r4_cam_D_s2 | 94 [91, 96] | 0 % | 100 / 100 | 100 / 29 | 100 / 58 | 0.88 |
+
+  - With the same config and budget, the camera actor beats the blind one on both seeds:
+    - overall 94–95 % vs 87–90 %;
+    - no falls;
+    - steep descent 100 / 100;
+    - 17 cm pit ascent 54 % with 15 s (26 / 48), against 17 % (8 / 48) for blind D.
+  - The two camera seeds agree closely, unlike the blind ones.
+- Robustness of the plain camera actor (`r4_cam_D_s1`), `scripts/eval_camera_robustness.sh <run dir>` (writes `<run dir>/robust/`). Pit and steep columns, levels 2–3, seeds 0–2, n = 24 per cell; success %, falls in brackets:
+
+| Map condition | Pit L2 | Pit L3 | Steep L2 | Steep L3 |
+| :--- | :--- | :--- | :--- | :--- |
+| nominal | 100 | 50 | 100 | 100 |
+| camera off (`--camera-off True`) | 0 | 0 | 92 (4) | 62 (33) |
+| map 8 cm too high (`--cam-fault 0.08,0,0,0`) | 100 | 54 (17) | 100 | 92 |
+| map 8 cm too low (`--cam-fault -0.08,0,0,0`) | 4 | 0 | 100 | 96 (4) |
+| noisy map, 8 cm + outliers (`--cam-fault 0,0,0,0.08`) | 100 | 50 | 100 | 100 |
+| map shifted 6 cm forward (`--cam-fault 0,0.06,0,0`) | 100 | 38 (4) | 100 | 100 |
+
+  - `r4_cam_D_s2` gives the same picture (pit L2 / L3; steep L2 / L3):
+    - nominal 100 / 33, 100 / 100;
+    - camera off 0 / 0, 100 / 100;
+    - map 8 cm low 17 / 0, 100 / 100;
+    - map 8 cm high 100 / 29, 96 / 62 (21 % falls);
+    - noisy 100 / 38, 100 / 100;
+    - shifted 6 cm forward 100 / 25, 100 / 92.
+  - The plain camera actor depends on the map completely for climbing. Without the camera, or with a map 8 cm too low, it does not climb even the 12 cm pit that blind actors climb 96–100 % of the time.
+  - This is the failure mode Miki et al. 2022 address with the gate and the fault noise model; the `r4_camGF*` runs test that fix.
+- Stair-edge swing clearance (blind, config D), a negative result:
+
+| Run | Overall | Falls | Steep L2 / L3 | Pit L2 / L3, 8 s | Pit L2 / L3, 15 s | Pit level at end / top-2 share |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| r4_blind_DL1_s1 (0.12 m / 0.06 m) | 86 [82, 90] | 1 % | 100 / 79 | 54 / 0 | 54 / 0 | 3.7 / 3 % |
+| r4_blind_DL1_s2 (0.12 m / 0.06 m) | 85 [80, 89] | 3 % | 100 / 54 | 71 / 0 | 83 / 0 | 3.6 / 2 % |
+| r4_blind_DL2_s1 (0.15 m / 0.10 m) | 85 [80, 88] | 2 % | 71 / 54 | 92 / 0 | 100 / 0 | 3.7 / 3 % |
+
+  - The higher clearance target with lookahead lowered the pit curriculum (3.6–3.7 vs 4.6–4.8) and removed 17 cm pit ascent entirely. Not pursued further.
+
+- Terrain head on the blind actor with config D (the perception-weight sweep):
+
+| Run | Overall | Falls | Steep L2 / L3 | Pit L2 / L3, 8 s | Pit L2 / L3, 15 s | Pit level at end / top-2 share |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| r4_blind_D (no head), s1 / s2 | 90 / 87 | 1 / 3 % | 92 / 96, 92 / 75 | 96 / 0, 75 / 4 | 100 / 33, 100 / 0 | 4.6 / 16 %, 4.8 / 24 % |
+| r4_tp003_D_s1 (weight 0.03, `2026-12-18_00-12-56`) | 89 [84, 92] | 1 % | 100 / 83 | 83 / 0 | 96 / 4 | 3.7 / 3 % |
+| r4_tp01_D_s1 (weight 0.1, `2026-12-18_00-10-24`) | 85 [81, 89] | 2 % | 92 / 83 | 50 / 0 | 50 / 0 | 3.2 / 1 % |
+
+  - As in Round 2, the terrain head on a blind actor did not help pit ascent. A larger weight lowered the pit curriculum further (3.2 at 0.1, 3.7 at 0.03, 4.6–4.8 without the head).
+  - This holds for single seeds only. Across Rounds 2–4 there is no run in which the blind terrain head helped climbing.
+
+- Large blind actor, `r4_blindL_D_s1` (`2026-12-18_00-53-32`): config D, `--runner.model-size large`, 5.25 M actor params (medium blind: 1.99 M). It took 87 min next to the large camera run and about 12 GB of GPU memory.
+  - Nominal suite: overall 90 [86, 93], 1 % falls, steep 100 / 96, pit L2 / L3 88 / 0 (15 s: 88 / 38), speed ratio 0.88.
+  - Curriculum: pit level 5.2 at the end, 33 % of pit time on the top two rows (medium blind D: 4.6–4.8, 16–24 %). The probe gives pit P(promote) 0.30 / 0.10 / 0.03 on L5 / L6 / L7, against 0.15 / 0.06 / 0.02 for `r4_blind_D_s1`.
+  - So the large blind actor climbs a little better in training (the best blind pit curriculum so far), and its 17 cm pit ascent with 15 s (38 %) is at the top of the blind range (0–38 %). It is still below the medium camera actor (50–58 %), and this is one seed.
+
+- Large camera actor, `r4_camL_D_s1` (`2026-12-18_01-02-35`): config D, `--runner.model-size large`, 10.68 M actor params. It took 134 min (87 of them next to the large blind run) and about 32 GB of GPU memory.
+  - Nominal suite: overall 95 [92, 97], no falls, steep 100 / 100, pit L2 / L3 100 / 46 (15 s: 100 / 71, 17 of 24, median 6.4 s), speed ratio 0.88. This is the best 17 cm pit ascent so far; it also succeeds from diagonal headings, where `r4_cam_D_s1` only succeeds when facing a stair side.
+  - Curriculum: pit level 5.1 at the end, 24 % on the top two rows. Its probe hit a Warp OOM next to the next camera job and is still missing.
+  - Robustness (`robust/`, same protocol as above; success %, falls in brackets):
+
+| Map condition | Pit L2 | Pit L3 | Steep L2 | Steep L3 |
+| :--- | :--- | :--- | :--- | :--- |
+| nominal | 100 | 46 (8) | 100 | 100 |
+| camera off | 0 (38) | 0 (50) | 0 (79) | 0 (83) |
+| map 8 cm too high | 62 (21) | 8 (8) | 71 (12) | 79 (12) |
+| map 8 cm too low | 29 (4) | 0 | 100 | 100 |
+| noisy map | 100 | 50 (4) | 100 | 100 |
+| map shifted 6 cm forward | 100 | 50 (4) | 100 | 100 |
+
+  - It is more dependent on the map than the medium camera actor. With the camera off it falls on most steep descents (79–83 %), where the medium camera actor still reached 62–100 %. A map 8 cm too high also costs it the 12 cm pit (62 %) and steep descent (71–79 %, with falls).
+  - So the large camera actor exploits a good map best and is the least robust policy so far. Deploying it needs either a reliable map or the robustness training below.
+- Second seed, `r4_camL_D_s2` (`2026-12-18_05-51-07`, `--env.seed 2`): 91 min to train, alone on the GPU.
+  - Nominal suite: overall 94 [90, 96], 1 % falls, steep 100 / 100, pit L2 / L3 100 / 29 (15 s: 100 / 38, 9 of 24, plus 5 falls), speed ratio 0.85. Pit level at the end 5.1, top-two share 28 %.
+  - Pooled over both seeds, the large camera actor climbs the 17 cm pit with 15 s in 26 / 48 trials (54 %), the same as the medium camera actor (26 / 48). The 71 % of seed 1 was a lucky seed. In these runs the large actor does not climb better than medium, and it is less robust (seed 1).
+  - Robustness of seed 2 (pit L2 / L3; steep L2 / L3; falls in brackets):
+    - nominal 100 / 46 (4), 100 / 100;
+    - camera off 0 / 0, 0 / 0, no falls: it stands still;
+    - map 8 cm high 100 / 4 (17), 96 (4) / 75 (17);
+    - map 8 cm low 79 / 8 (4), 100 / 100;
+    - noisy 100 / 38, 100 / 100;
+    - shifted 6 cm forward 100 / 29 (8), 100 / 96.
+  - Seed 2 handles a map 8 cm too low better than seed 1 (12 cm pit 79 % vs 29 %). With the camera off it stands still; seed 1 walked and fell. A map 8 cm too high makes both fall on 17 cm steps (17 % for seed 2). Both seeds need a working camera.
+
+- Paper recipe on the camera actor, `r4_camGFT_D_s1` (`2026-12-17_21-39-03`): config D, gate (`--runner.actor-gated-fusion True`), per-episode map faults (`--runner.cam-fault-probs 0.3,0.1`), terrain head 0.1.
+  - Nominal suite: overall 93 [89, 95], no falls, steep 100 / 96, pit L2 / L3 96 / 21 (15 s: 96 / 21), speed ratio 0.85.
+  - Robustness (same protocol as above):
+
+| Map condition | Pit L2 | Pit L3 | Steep L2 | Steep L3 |
+| :--- | :--- | :--- | :--- | :--- |
+| nominal | 92 | 21 | 100 | 100 |
+| camera off | 0 | 0 | 0 | 0 |
+| map 8 cm too high | 100 | 21 (8) | 96 | 92 |
+| map 8 cm too low | 58 | 8 | 100 | 100 |
+| noisy map | 96 | 29 (4) | 100 | 100 |
+| map shifted 6 cm forward | 96 | 33 | 100 | 100 |
+
+  - Training with map faults made the policy much less sensitive to a map that is too low (pit L2: 58 % vs 4 % for the plain camera actor).
+  - It cost nominal 17 cm pit ascent (21 % vs 29–46 %).
+  - With the camera off it does not walk at all: it stands still with no falls, even on steep descent. A blank map was never seen in training, and it reads as flat ground at body height. The dropout runs (`r4_camGFTdrop_D_s1`, `r4_camDrop_D_s1`) train with blank maps.
+- Paper recipe + camera dropout, `r4_camGFTdrop_D_s1` (`2026-12-17_23-30-42`): as `r4_camGFT_D_s1` plus `--runner.cam-dropout-prob 0.2`.
+  - Nominal suite: overall 92 [88, 94], no falls, steep 100 / 100, pit L2 / L3 100 / 0 (15 s: 100 / 33), speed ratio 0.86.
+  - Robustness (pit L2 / L3; steep L2 / L3):
+    - nominal 96 / 4, 100 / 100;
+    - camera off 96 / 0, 92 / 62 (4 % falls);
+    - map 8 cm high 100 / 12, 100 / 96;
+    - map 8 cm low 96 / 0, 100 / 100;
+    - noisy 96 / 12, 100 / 100;
+    - shifted 6 cm forward 100 / 12, 100 / 100.
+  - It is the first policy that keeps working in every map condition. With the camera off it falls back to blind-level performance: 12 cm pit 96 %, about what blind D does.
+  - It has lost the camera's advantage on 17 cm pit steps: 0–12 % in 8 s, 33 % in 15 s, against 29–46 % / 50–58 % for the plain camera actor. Robustness and exploiting the map at 17 cm trade off in these runs.
+
+- Camera dropout alone, `r4_camDrop_D_s1` (`2026-12-18_03-17-38`): plain camera actor with config D and `--runner.cam-dropout-prob 0.2`; no gate, no map faults, no terrain head. 39 min to train.
+  - Nominal suite: overall 95 [92, 97], 1 % falls, steep 100 / 92, pit L2 / L3 96 / 50 (15 s: 100 / 46, median 9.5 s), speed ratio 0.88. It keeps the camera's 17 cm advantage, so dropout itself does not cost it; in `r4_camGFTdrop_D_s1` the gate, the map faults or the terrain head did.
+  - Robustness (pit L2 / L3; steep L2 / L3; falls in brackets):
+    - nominal 100 / 42, 100 / 92 (8);
+    - camera off 88 / 0, 96 / 88 (8);
+    - map 8 cm high 88 / 0, 100 / 92 (8);
+    - map 8 cm low 21 / 0, 100 / 92 (4);
+    - noisy 100 / 38, 100 / 96;
+    - shifted 6 cm forward 100 / 33, 100 / 100.
+  - With the camera off it falls back to blind-level performance (12 cm pit 88 %, steep descent 88–96 %), like `r4_camGFTdrop_D_s1`.
+  - A map 8 cm too low still breaks the 12 cm pit (21 %), as for the plain camera actor (4–17 %). Dropout teaches "no map", not "wrong map"; the map-fault training is what fixed the low map in `r4_camGFT*` (58–96 %).
+  - Next: `r4_camGFdrop_D_s1` = gate + map faults + dropout without the terrain head, which hurt the pit curriculum in every blind run. It replaced the queued `r4_camGFTdrop_D_s2` and `r4_camGF_D_s1`.
+
+- Twice the training, `r4_cam_D_24k_s1` (`2026-12-18_03-57-16`): plain camera actor, config D, 24000 iters, same training seed as `r4_cam_D_s1`. 74 min to train.
+  - Nominal suite: overall 91 [87, 94], no falls, steep 100 / 92, pit L2 / L3 83 / 21 (15 s: 96 / 50, median 8.6 s), speed ratio 0.81.
+  - The curriculum stops moving at about 12000 iters. Pit level: 4.7 at 8000, 5.0 at 12000, 5.1 from 16000 to 24000. Pit top-two share: 21 % at 12000, 23–26 % after. Mean level: 5.7–5.8 from 12000 on.
+  - Its eval is no better than the 12000-iter runs: 17 cm pit 21 % vs 29–46 % in 8 s, 50 % vs 50–58 % in 15 s. It also walks slower (speed ratio 0.81 vs 0.88–0.90), and 12 cm pit dropped to 83 % in 8 s, mostly timeouts.
+  - Robustness (pit L2 / L3; steep L2 / L3; falls in brackets):
+    - nominal 88 / 4, 100 / 92 (4);
+    - camera off 0 / 0, 100 / 100;
+    - map 8 cm high 100 / 29 (8), 83 (8) / 88 (8);
+    - map 8 cm low 0 / 0, 96 (4) / 100;
+    - noisy 83 / 21, 100 / 100;
+    - shifted 6 cm forward 75 / 17, 100 / 100.
+    - Same pattern as the 12000-iter plain camera actor: it cannot climb the pit with the camera off or with a map 8 cm too low.
+  - With this setup, training past 12000 iters does not help. More budget should go to seeds, model size or the training distribution.
+
+- Gate + map faults + dropout without the terrain head, `r4_camGFdrop_D_s1` (`2026-12-18_05-11-59`): as `r4_camGFTdrop_D_s1` minus `--runner.policy.terrain-pred-weight 0.1`. 39 min to train.
+  - Nominal suite: overall 95 [92, 97], no falls, steep 100 / 100, pit L2 / L3 100 / 42 (15 s: 100 / 75, 18 of 24, median 7.0 s, 2 falls), speed ratio 0.87.
+  - This is the best 17 cm pit ascent with 15 s so far, above the large camera actor (71 %). Removing the terrain head brought back the 17 cm ascent that `r4_camGFTdrop_D_s1` had lost (33 %). One seed.
+  - Robustness (pit L2 / L3; steep L2 / L3; falls in brackets):
+
+| Map condition | Pit L2 | Pit L3 | Steep L2 | Steep L3 |
+| :--- | :--- | :--- | :--- | :--- |
+| nominal | 100 | 33 (17) | 100 | 96 (4) |
+| camera off | 33 | 0 | 100 | 75 (17) |
+| map 8 cm too high | 100 | 58 (8) | 100 | 100 |
+| map 8 cm too low | 71 | 0 | 100 | 96 (4) |
+| noisy map | 100 | 33 (4) | 100 | 100 |
+| map shifted 6 cm forward | 100 | 33 | 100 | 100 |
+
+  - It keeps walking with the camera off and does not stand still, but its blind fallback is weaker than with the head: 12 cm pit 33 % vs 96 % for `r4_camGFTdrop_D_s1` and 88 % for `r4_camDrop_D_s1`.
+  - A map 8 cm too low costs less than for the plain camera actor (12 cm pit 71 % vs 4–17 %) but more than with the head (96 %).
+  - So inside the camera actor the terrain head does help: it makes the GRU carry terrain information from proprioception, which carries the policy when the map is blank or wrong. The price is the 17 cm ascent with a good map. `r4_camGFT003drop_D_s1` (head weight 0.03) tests a middle point.
+- Second seed, `r4_camGFdrop_D_s2` (`2026-12-18_07-22-26`, `--env.seed 2`): 38 min to train.
+  - Nominal suite: overall 90 [86, 93], 2 % falls, steep 100 / 96, pit L2 / L3 96 / 0 (15 s: 100 / 58, 14 of 24, median 9.8 s, 4 falls), speed ratio 0.85.
+  - It climbs the 17 cm pit, but slowly: none within 8 s and 58 % within 15 s. Seed 1 climbed 42 % within 8 s.
+  - Pooled over both seeds, 17 cm pit with 15 s: 32 / 48 = 67 % [53, 78]. The plain camera actor gets 26 / 48 = 54 % [40, 68], and gate + faults + head + dropout gets 8 / 24 = 33 %. The gap to the plain camera actor is within the noise, so dropping the head recovers the plain actor's level on 17 cm but does not clearly beat it.
+  - Robustness of seed 2 (pit L2 / L3; steep L2 / L3; falls in brackets):
+    - nominal 100 / 8 (12), 100 / 96;
+    - camera off 83 / 0 (25), 92 (4) / 75 (12);
+    - map 8 cm high 100 / 4 (33), 100 / 83 (8);
+    - map 8 cm low 100 / 0 (8), 100 / 100;
+    - noisy 100 / 4 (8), 100 / 96 (4);
+    - shifted 6 cm forward 96 (4) / 4 (4), 100 / 92 (8).
+  - Seed 2 is more robust than seed 1. With the camera off it climbs the 12 cm pit in 83 % of trials (seed 1: 33 %), and with a map 8 cm too low in 100 % (seed 1: 71 %). Pooled: camera off 58 %, low map 86 %, against 96 % / 96 % for `r4_camGFTdrop_D_s1` and 0–17 % for the plain camera actor.
+  - Its weak point is the 17 cm pit within 8 s, where it falls in 8–33 % of trials depending on the map; a map 8 cm too high gives the most falls.
+
+- Smaller terrain head, `r4_camGFT003drop_D_s1` (`2026-12-18_08-00-32`): as `r4_camGFTdrop_D_s1` with `--runner.policy.terrain-pred-weight 0.03`. 37 min to train.
+  - Nominal suite: overall 92 [89, 95], 1 % falls, steep 100 / 100, pit L2 / L3 100 / 8 (15 s: 100 / 46, 11 of 24, median 8.4 s), speed ratio 0.81.
+  - Robustness (pit L2 / L3; steep L2 / L3; falls in brackets):
+    - nominal 100 / 8 (4), 100 / 100;
+    - camera off 71 / 0, 100 / 96;
+    - map 8 cm high 100 / 0, 100 / 100;
+    - map 8 cm low 96 / 4, 100 / 100;
+    - noisy 100 / 25, 100 / 96 (4);
+    - shifted 6 cm forward 96 / 8 (4), 100 / 100.
+  - It sits between head weight 0.1 and no head on both axes. 17 cm pit with 15 s: 0.1 → 33 %, 0.03 → 46 %, none → 67 % (two seeds). Camera off, 12 cm pit: 0.1 → 96 %, 0.03 → 71 %, none → 58 % (two seeds). Map 8 cm low, 12 cm pit: 96 %, 96 %, 86 %.
+  - It is the steadiest of the robust variants: no falls in any map condition except 4 % on the noisy and shifted maps. It is also the slowest (speed ratio 0.81).
+
+- Curriculum probe of the Round 4 runs (pit column, P(promote) on L5 / L6 / L7 = 13 / 15 / 17 cm; about 192 episodes per cell). The probe always runs the task's default training commands (`vx ∈ (−1, 1)`, 20 % straight-forward segments) and mjlab's 0.5 demotion rule, not config D. Runs are compared under the same commands, but the numbers are not the config-D training rates. The forward-command column is the cleanest comparison.
+
+| Run | All commands | Forward commands | Steep L7 P(promote) / falls |
+| :--- | :--- | :--- | :--- |
+| blind D s1 / s2 | 0.15 / 0.06 / 0.02, 0.29 / 0.17 / 0.05 | 0.41 / 0.21 / 0.00, 0.64 / 0.35 / 0.09 | 0.52 / 37 %, 0.49 / 40 % |
+| blind B s1 | 0.15 / 0.06 / 0.01 | 0.32 / 0.08 / 0.00 | 0.59 / 36 % |
+| blind DL1 s1 / s2, DL2 s1 | ≤ 0.13 / 0.04 / 0.01 | ≤ 0.21 / 0.02 / 0.02 | 0.46–0.65 / 37–40 % |
+| blind tp003 / tp01 | 0.14 / 0.05 / 0.01, 0.12 / 0.01 / 0.02 | 0.24 / 0.04 / 0.00, 0.14 / 0.00 / 0.00 | 0.74 / 11 %, 0.49 / 48 % |
+| blind large | 0.30 / 0.10 / 0.03 | 0.56 / 0.22 / 0.00 | 0.73 / 23 % |
+| camera D s1 / s2 | 0.42 / 0.27 / 0.11, 0.40 / 0.22 / 0.07 | 0.69 / 0.39 / 0.18, 0.64 / 0.35 / 0.22 | 0.78 / 15 %, 0.82 / 12 % |
+| camGFT | 0.38 / 0.21 / 0.05 | 0.63 / 0.42 / 0.05 | 0.71 / 12 % |
+| camGFTdrop | 0.32 / 0.10 / 0.03 | 0.64 / 0.30 / 0.02 | 0.78 / 10 % |
+| camera D large s1 / s2 | 0.59 / 0.38 / 0.19, 0.49 / 0.35 / 0.14 | 0.90 / 0.69 / 0.35, 0.86 / 0.62 / 0.27 | 0.73 / 22 %, 0.71 / 13 % |
+| camera D 24k | 0.30 / 0.16 / 0.09 | 0.59 / 0.37 / 0.20 | 0.72 / 15 % |
+| camDrop | 0.49 / 0.24 / 0.12 | 0.80 / 0.40 / 0.26 | 0.58 / 37 % |
+| camGFdrop s1 / s2 | 0.22 / 0.18 / 0.06, 0.28 / 0.16 / 0.04 | 0.39 / 0.46 / 0.10, 0.60 / 0.29 / 0.06 | 0.72 / 23 %, 0.61 / 32 % |
+| camGFT003drop | 0.22 / 0.17 / 0.05 | 0.52 / 0.30 / 0.07 | 0.59 / 26 % |
+
+  - On 17 cm pit steps with forward commands, the actors without map faults promote most: large camera 0.27–0.35, camera dropout 0.26, plain camera 0.18–0.22. Every blind run and every run trained with map faults stays at ≤ 0.10.
+  - The faulted runs still climb the 17 cm pit in the 15 s eval (camGFdrop 58–75 %), but slowly (median 7–10 s). The probe promotes only when an env covers 80 % of the commanded distance in its 20 s episode, so a slow climb seldom counts. The probe measures climbing speed under the training commands, not whether the robot gets up.
+  - The probes of the last seven runs ran on an otherwise idle GPU at the end of the campaign (08:44–08:52).
+
+#### Round 4 summary (2026-12-18 09:15)
+- 20 runs, all on `SuperMimic-Quad-Stairs-Go2`. Pooled per recipe (eval seeds 0–2; 17 cm pit with 15 s is n = 24 per training seed; camera off / map 8 cm low are the 12 cm pit from `robust/`, 8 s):
+
+| Recipe (training seeds) | Overall | 17 cm pit, 8 s | 17 cm pit, 15 s | 12 cm pit, camera off | 12 cm pit, map 8 cm low | Train time |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| blind D, medium (2) | 89 [86, 91] | 1 / 48 | 17 % [9, 30] | – | – | 60–62 min* |
+| blind D, large (1) | 90 [86, 93] | 0 / 24 | 38 % [21, 57] | – | – | 86 min* |
+| camera D, medium (2) | 95 [93, 96] | 18 / 48 | 54 % [40, 67] | 0 / 48 | 5 / 48 | 38–39 min |
+| camera D, large (2) | 95 [92, 96] | 18 / 48 | 54 % [40, 67] | 0 / 48 | 26 / 48 | 91 min alone |
+| camera D, 24000 iters (1) | 91 [87, 94] | 5 / 24 | 50 % [31, 69] | 0 / 24 | 0 / 24 | 74 min |
+| camera + dropout (1) | 95 [92, 97] | 12 / 24 | 46 % [28, 65] | 21 / 24 | 5 / 24 | 39 min |
+| gate + faults + head 0.1 (1) | 93 [89, 95] | 5 / 24 | 21 % [9, 40] | 0 / 24 | 14 / 24 | 40 min |
+| gate + faults + head 0.1 + dropout (1) | 92 [88, 94] | 0 / 24 | 33 % [18, 53] | 23 / 24 | 23 / 24 | 39 min |
+| gate + faults + head 0.03 + dropout (1) | 92 [89, 95] | 2 / 24 | 46 % [28, 65] | 17 / 24 | 23 / 24 | 37 min |
+| **gate + faults + dropout, no head (2)** | 93 [90, 95] | 10 / 48 | **67 % [53, 78]** | 28 / 48 | 41 / 48 | 38–39 min |
+
+  \* trained next to other jobs (three blind medium runs at once, or the large blind run next to the large camera run). Camera jobs trained alone.
+- Findings:
+  1. The camera is what makes 17 cm pit ascent work. The curriculum and command changes (configs B and D) did not change blind 17 cm ascent compared with Round 3; the probe shows pit promotion collapsing above 11 cm for every blind run, so the limit is the blind gait, not the curriculum rule.
+  2. Bigger and longer did not help the camera actor. Large climbs the 17 cm pit as often as medium (26 / 48 each) and needs the camera more. 24000 iters gave nothing over 12000; the curriculum is flat after about 12000.
+  3. Robustness comes from two separate ingredients. Camera dropout teaches walking without a map. Map faults teach walking with a wrong map, especially one that is too low. The plain camera actor fails both tests (0–17 % on the 12 cm pit).
+  4. The terrain head trades 17 cm ascent for a stronger blind fallback, monotonically in its weight (17 cm with 15 s: 33 / 46 / 67 % for 0.1 / 0.03 / 0; camera off: 96 / 71 / 58 %). On a blind actor it only hurt (Rounds 2–4).
+  5. Negative results: stair-edge lookahead swing clearance, and the terrain head on blind actors.
+  6. Seed variance is large (for example camGFdrop seed 1 vs 2: 17 cm with 8 s 42 % vs 0 %, camera off 33 % vs 83 %). Single-seed differences of 10–20 points are not reliable.
+- Recommended Stairs-Go2 checkpoint for Orin Nano (medium, 3.50 M actor, ONNX inputs unchanged): `r4_camGFdrop_D_s1` (`2026-12-18_05-11-59`). Recipe: config D + `--runner.actor-gated-fusion True --runner.cam-fault-probs 0.3,0.1 --runner.cam-dropout-prob 0.2`, no terrain head. It has the best 17 cm ascent and survives a high, noisy or shifted map. Its own blind fallback is weak (camera off: 12 cm pit 33 %); seed 2 (`2026-12-18_07-22-26`) falls back better (83 %) but climbs 17 cm more slowly (0 % within 8 s). If the map is expected to fail often (camera blackouts, large height drift), use `r4_camGFTdrop_D_s1` (`2026-12-17_23-30-42`, head 0.1) or `r4_camGFT003drop_D_s1` (`2026-12-18_08-00-32`, head 0.03) instead, at the cost of 17 cm ascent.
+- Open issues and next steps:
+  - Even the best recipe climbs the 17 cm pit in only about two thirds of trials with 15 s, and slowly (median 7–10 s); the 8 s budget is met in 0–42 %.
+  - More training seeds for camGFdrop and camGFT003drop before choosing between them.
+  - The fault model (±10 cm height offset, ±6 cm xy shift, 8 cm noise) is a guess. Calibrate it against the Orin Nano elevation map on the real Go2.
+  - Measure TensorRT FP16 latency of the medium camera actor on the Orin Nano.
+  - The curriculum probe runs the default commands, not config D (see above).
+  - Not tried: raising the training step cap above 0.17 m (`--runner.train-env.max-step-height`, the dropped `r4_blind_E_s1`), on a camera actor.
+  - The camera actor also roughly doubles pit promotion on 13–15 cm, yet its pit level at the end of training (4.7–4.8) is no higher than blind D. On 11 cm steps (L4) both are demoted in about 40 % of probe episodes, which holds envs below the rows where the camera helps. The large blind actor is demoted in only 22 % there, which fits its higher pit level (5.2).
+  - Steep descent at 17 cm: blind runs fall in 23–48 % of probe episodes (backward descents included), camera runs in 10–15 %.
+
+### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
+The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.
+- What it does:
+  - A belief encoder (2-layer GRU) fuses proprioception with 208 height samples on rings around each foot.
+  - An attentional gate `b = g_b(b') + sigmoid(g_a(b')) ⊙ l_e` decides how much exteroception reaches the policy.
+  - A decoder reconstructs the noiseless heights, with loss weight 0.5 next to behaviour cloning.
+  - The student is trained with a mapping-failure noise model, drawn per episode: nominal 60 %, large offset / drift 30 %, large noise 10 %, plus per-step point and foot noise and outliers.
+  - Box stairs up to 22 cm; adaptive terrain curriculum; a CPG with 0.2 m nominal swing height.
+  - The proprioceptive baseline starts failing at 20 cm steps on ANYmal (front legs get stuck); the perceptive policy climbs 30.5 cm, and still climbs stairs with the sensors covered by recognising the riser on contact.
+- How it maps onto this repo:
+  - The terrain head (`policy.terrain_pred_weight`) plays the role of their decoder, but reconstructs from the GRU state of our actor.
+  - The fault model is `runner.cam_fault_probs` (offset / noisy shares), with `cam_fault_z_m`, `cam_fault_xy_m` and `cam_fault_noise_m`. It shifts the camera map in world xy, offsets its heights, or adds noise and 5 % outliers, once per episode, in the real env and through imagination. `eval_quad.py --cam-fault z,x,y,noise` applies one fault to every trial.
+  - `runner.actor_gated_fusion` gates the camera embedding before the action decoder with `sigmoid(MLP(GRU output))`.
+  - `runner.cam_dropout_prob` blanks the map entirely; the paper did not train with dropout.
+  - A Go2 step of 17 cm is relatively taller than 20 cm for ANYmal, so blind failure at 17 cm is consistent with the paper's baseline.
+  - Not adopted: teacher–student distillation (the world model and critic already use the privileged map), the per-foot ring sampling, and the CPG action space.

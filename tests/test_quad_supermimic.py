@@ -261,3 +261,112 @@ def test_local_logger_without_wandb(tmp_path: Path) -> None:
   logger.close()
   assert (tmp_path / "run_config.json").exists()
   assert (tmp_path / "metrics.jsonl").exists()
+
+
+def test_train_env_overrides_stairs() -> None:
+  """Training-only overrides change commands, curriculum and terrain mix; defaults change nothing."""
+  import mjlab.tasks  # noqa: F401
+  from mjlab.tasks.registry import load_env_cfg
+
+  import supermimic.tasks  # noqa: F401
+  from supermimic.quad.curriculum import terrain_levels_vel_tunable
+  from supermimic.quad.env_cfgs import QuadTrainEnvOverrides, apply_train_env_overrides
+
+  base = load_env_cfg("SuperMimic-Quad-Stairs-Go2", play=False)
+  apply_train_env_overrides(base, QuadTrainEnvOverrides())
+  assert base.curriculum["terrain_levels"].func is not terrain_levels_vel_tunable
+  assert len(base.curriculum["command_vel"].params["velocity_stages"]) == 3
+
+  cfg = load_env_cfg("SuperMimic-Quad-Stairs-Go2", play=False)
+  ov = QuadTrainEnvOverrides(
+    cmd_lin_vel_x=(-0.5, 1.0),
+    cmd_rel_forward_envs=0.4,
+    demote_fraction=0.3,
+    top_keep=3,
+    terrain_proportions=(0.1, 0.2, 0.35, 0.15, 0.1, 0.1),
+    max_step_height=0.2,
+  )
+  apply_train_env_overrides(cfg, ov)
+  twist = cfg.commands["twist"]
+  assert twist.ranges.lin_vel_x == (-0.5, 1.0) and twist.rel_forward_envs == 0.4
+  stages = cfg.curriculum["command_vel"].params["velocity_stages"]
+  assert len(stages) == 1 and stages[0]["lin_vel_x"] == (-0.5, 1.0)
+  term = cfg.curriculum["terrain_levels"]
+  assert term.func is terrain_levels_vel_tunable
+  assert term.params["demote_fraction"] == 0.3 and term.params["top_keep"] == 3
+  subs = cfg.scene.terrain.terrain_generator.sub_terrains
+  assert subs["stairs_down_inv"].proportion == 0.35
+  assert subs["stairs_down_inv"].step_height_range[1] == 0.2
+  assert subs["stairs_up_moderate"].step_height_range[1] < 0.15  # moderate stairs untouched
+  with pytest.raises(ValueError):
+    apply_train_env_overrides(cfg, QuadTrainEnvOverrides(terrain_proportions=(1.0,)))
+
+
+def test_blank_spatial_cam_scan() -> None:
+  """Camera dropout blanks only the selected envs, to the encoding of fully occluded cells."""
+  from supermimic.quad.terrain_map import blank_spatial_cam_scan
+
+  k = 6
+  cam = torch.rand(3, 3 * k)
+  off = torch.tensor([True, False, True])
+  out = blank_spatial_cam_scan(cam, off, nominal_base_height=0.3)
+  assert torch.equal(out[1], cam[1])
+  for i in (0, 2):
+    assert torch.allclose(out[i, :k], torch.full((k,), -0.2))  # flat ground at -0.3 m / 1.5
+    assert torch.count_nonzero(out[i, k:]) == 0  # obstacle and visibility channels
+  assert blank_spatial_cam_scan(cam, None, 0.3) is cam
+
+
+def test_camera_fault_model_and_gated_actor() -> None:
+  """Mapping faults shift / offset / perturb the camera map; the gated actor keeps the ONNX contract."""
+  res = 0.04
+  xs = torch.arange(-3.0, 3.0 + 0.5 * res, res)
+  gx, gy = torch.meshgrid(xs, xs, indexing="xy")
+  hmap = torch.where(gx > 0.5, torch.full_like(gx, 0.15), torch.zeros_like(gx))  # one 15 cm step
+  tmap = DifferentiableTerrainMap(
+    hmap=hmap.unsqueeze(0).unsqueeze(0),
+    x_min=-3.0,
+    x_max=float(xs[-1]),
+    y_min=-3.0,
+    y_max=float(xs[-1]),
+    resolution=res,
+    max_climb_height=0.17,
+  )
+  cam_off, cam_shape = make_grid_xy_offsets((1.38, 1.14), 0.06, (0.84, 0.0))
+  lut = CameraRayOcclusionLUT(cam_off, cam_shape, (0.288, 0.0, 0.077))
+  r_pos = torch.tensor([[0.0, 0.0, 0.31]] * 2)
+  r_quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 2)
+
+  def query(fault: torch.Tensor | None) -> torch.Tensor:
+    return tmap.query_spatial_cam_map(
+      r_pos, r_quat, cam_off, cam_shape, lut, nominal_base_height=0.31, corrupt=False, fault=fault
+    )
+
+  clean = query(None)
+  assert torch.allclose(query(torch.zeros(2, 4)), clean)
+  k = cam_shape[0] * cam_shape[1]
+  vis = clean[:, 2 * k :] > 0.5
+  biased = query(torch.tensor([[0.06, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]))
+  delta = (biased[0, :k] - clean[0, :k]) * 1.5
+  # Seen cells move up by the bias, weighted by the soft line-of-sight visibility (> 0.45).
+  assert ((delta[vis[0]] > 0.025) & (delta[vis[0]] < 0.0601)).all()
+  assert torch.allclose(biased[1], clean[1])
+  shifted = query(torch.tensor([[0.0, 0.3, 0.0, 0.0]] * 2))  # map built 0.3 m ahead: step looks closer
+  assert (shifted[0, :k] > clean[0, :k] + 1e-3).any()
+  noisy = query(torch.tensor([[0.0, 0.0, 0.0, 0.08]] * 2))
+  err = (noisy[:, :k] - clean[:, :k]).abs() * 1.5  # noise <= 0.08 m plus outliers of 0.24 m
+  assert (err <= 0.32 + 1e-4).all() and (err > 1e-3).any()
+
+  actor = SpatialPerceptiveActor(
+    proprio_dim=42,
+    cmd_dim=3,
+    cam_scan_dim=3 * k,
+    action_dim=12,
+    spatial_cam_chw=(3, cam_shape[0], cam_shape[1]),
+    model_size="small",
+    gated_fusion=True,
+  )
+  assert actor.cam_gate is not None
+  h = torch.zeros(2, actor.gru_hidden_dim)
+  actions, h_out = actor(torch.randn(2, 42), torch.randn(2, 3), clean, h)
+  assert actions.shape == (2, 12) and h_out.shape == h.shape

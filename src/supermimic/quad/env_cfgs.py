@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import math
 from typing import Literal
 
@@ -390,3 +390,81 @@ def make_quad_env_cfg(
       )
 
   return cfg
+
+
+@dataclass
+class QuadTrainEnvOverrides:
+  """Training-only changes to a Stairs / Flat env config (evaluation keeps the task's play config).
+
+  The defaults change nothing. Stored in ``run_config.json`` under ``runner_cfg.train_env``.
+  """
+
+  cmd_lin_vel_x: tuple[float, float] | None = None
+  """Forward-velocity command range. Replaces the ``command_vel`` curriculum stages (whose first
+  stage sets ``(-1.0, 1.0)``; later stages start at 120k env steps and are never reached)."""
+  cmd_rel_forward_envs: float | None = None
+  """Share of command segments that walk straight forward (mjlab default 0.2)."""
+  demote_fraction: float = 0.5
+  """Demote when an env walked less than this share of its commanded distance (mjlab: 0.5)."""
+  top_keep: int = 0
+  """0: an env promoted past the top row goes to a random row (mjlab). k > 0: to one of the k
+  hardest rows."""
+  terrain_proportions: tuple[float, ...] | None = None
+  """Per-column spawn shares, in sub-terrain order (Stairs: flat, stairs_up_moderate,
+  stairs_down_inv, stairs_up_steep, slopes, rough)."""
+  max_step_height: float | None = None
+  """Training stair step-height cap (default: the robot's ``max_stair_step_height``)."""
+
+
+def apply_train_env_overrides(cfg: ManagerBasedRlEnvCfg, ov: QuadTrainEnvOverrides) -> None:
+  """Apply ``ov`` to a training env config in place."""
+  twist = cfg.commands.get("twist")
+  if ov.cmd_lin_vel_x is not None:
+    assert isinstance(twist, UniformVelocityCommandCfg)
+    lo, hi = float(ov.cmd_lin_vel_x[0]), float(ov.cmd_lin_vel_x[1])
+    cv = cfg.curriculum.get("command_vel")
+    if cv is not None:
+      stages = cv.params["velocity_stages"]
+      first = dict(stages[0])
+      first["lin_vel_x"] = (lo, hi)
+      cv.params["velocity_stages"] = [first]
+    twist.ranges.lin_vel_x = (lo, hi)
+  if ov.cmd_rel_forward_envs is not None:
+    assert isinstance(twist, UniformVelocityCommandCfg)
+    twist.rel_forward_envs = float(ov.cmd_rel_forward_envs)
+
+  terrain = cfg.scene.terrain
+  gen = terrain.terrain_generator if terrain is not None else None
+  if ov.demote_fraction != 0.5 or ov.top_keep > 0:
+    from mjlab.managers.curriculum_manager import CurriculumTermCfg
+
+    from supermimic.quad.curriculum import terrain_levels_vel_tunable
+
+    if "terrain_levels" not in cfg.curriculum:
+      raise ValueError("demote_fraction / top_keep need a terrain-level curriculum.")
+    cfg.curriculum["terrain_levels"] = CurriculumTermCfg(
+      func=terrain_levels_vel_tunable,
+      params={
+        "command_name": "twist",
+        "demote_fraction": float(ov.demote_fraction),
+        "top_keep": int(ov.top_keep),
+      },
+    )
+  if ov.terrain_proportions is not None:
+    if gen is None:
+      raise ValueError("terrain_proportions needs a terrain generator.")
+    subs = list(gen.sub_terrains.values())
+    if len(ov.terrain_proportions) != len(subs):
+      raise ValueError(
+        f"terrain_proportions has {len(ov.terrain_proportions)} entries, expected {len(subs)} "
+        f"({list(gen.sub_terrains.keys())})."
+      )
+    for sub, p in zip(subs, ov.terrain_proportions, strict=True):
+      sub.proportion = float(p)
+  if ov.max_step_height is not None:
+    if gen is None:
+      raise ValueError("max_step_height needs a terrain generator.")
+    for sub in gen.sub_terrains.values():
+      rng = getattr(sub, "step_height_range", None)
+      if rng is not None and rng[1] >= 0.15:
+        sub.step_height_range = (rng[0], float(ov.max_step_height))

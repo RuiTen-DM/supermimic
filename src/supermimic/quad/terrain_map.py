@@ -439,8 +439,14 @@ class DifferentiableTerrainMap(nn.Module):
     ray_lut: CameraRayOcclusionLUT,
     nominal_base_height: float = 0.31,
     corrupt: bool = True,
+    fault: torch.Tensor | None = None,
   ) -> torch.Tensor:
     """Query 3-channel forward spatial perception map ``[B, 3 * H_y * W_x]``.
+
+    ``fault`` (``[B, 4]``: z bias m, x shift m, y shift m, noise amplitude m) simulates mapping
+    failures (Miki et al. 2022): the map is built at a world-frame xy shift from the robot, every
+    seen height is offset by the bias, and seen cells get uniform noise of that amplitude plus
+    5 % outliers of +/- 3x the amplitude. Rows of zeros leave the map unchanged.
 
     Channels (reshaped to ``[B, 3, H_y, W_x]``):
       - Channel 0 (``elev_rel``): ``(surface_z - root_z) / 1.5`` in ``[-1, 1]`` (masked in shadows);
@@ -460,10 +466,15 @@ class DifferentiableTerrainMap(nn.Module):
         elev = elev + (torch.rand_like(elev) * 2.0 - 1.0) * (0.02 / 1.5) * vis
       return torch.stack([elev, obs, vis], dim=1).reshape(b, 3 * k_pts)
 
-    pts_w = self._yaw_aligned_world_points(root_pos_w, root_quat_w, local_xy_offsets)
+    query_root = root_pos_w
+    if fault is not None:
+      query_root = root_pos_w + F.pad(fault[:, 1:3], (0, 1))
+    pts_w = self._yaw_aligned_world_points(query_root, root_quat_w, local_xy_offsets)
     hit_z = self.query_points(pts_w)  # [B, K]
     obs_p = self.query_obs(pts_w)  # [B, K]
     dz = hit_z - root_pos_w[:, 2:3]  # [B, K]
+    if fault is not None:
+      dz = dz + fault[:, 0:1]
 
     # Geometric line-of-sight occlusion from head-mounted camera (detached shadow mask)
     with torch.no_grad():
@@ -496,8 +507,28 @@ class DifferentiableTerrainMap(nn.Module):
       obs_jitter = (torch.rand_like(vis_obs) * 2.0 - 1.0) * 0.04 * hard_vis
       vis_obs = (vis_obs + obs_jitter).clamp(0.0, 1.0)
 
+    if fault is not None:
+      amp = fault[:, 3:4]
+      noise = (torch.rand_like(vis_dz) * 2.0 - 1.0) * amp
+      outlier = (torch.rand_like(vis_dz) < 0.05).float() * torch.sign(torch.rand_like(vis_dz) - 0.5)
+      vis_dz = vis_dz + (noise + outlier * 3.0 * amp) * hard_vis
+
     elev_norm = (vis_dz / 1.5).clamp(-1.0, 1.0)
     return torch.stack([elev_norm, vis_obs, hard_vis], dim=1).reshape(b, 3 * k_pts)
+
+
+def blank_spatial_cam_scan(
+  cam_scan: torch.Tensor, off: torch.Tensor | None, nominal_base_height: float
+) -> torch.Tensor:
+  """Replace the 3-channel camera map of envs where ``off`` with a map in which every cell is
+  occluded: elevation = flat ground at nominal base height, obstacle 0, visibility 0. This is
+  exactly how ``query_spatial_cam_map`` encodes cells it cannot see."""
+  if off is None or cam_scan.shape[-1] == 0:
+    return cam_scan
+  k = cam_scan.shape[-1] // 3
+  blank = cam_scan.new_zeros(cam_scan.shape[-1])
+  blank[:k] = max(-1.0, -nominal_base_height / 1.5)
+  return torch.where(off.reshape(-1, 1).bool(), blank.unsqueeze(0), cam_scan)
 
 
 def corrupt_head_camera_scan(

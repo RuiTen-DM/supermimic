@@ -51,6 +51,7 @@ from supermimic.quad.robots import QUAD_SPECS
 from supermimic.quad.terrain_map import (
   CameraRayOcclusionLUT,
   DifferentiableTerrainMap,
+  blank_spatial_cam_scan,
   corrupt_head_camera_scan,
   make_grid_xy_offsets,
 )
@@ -104,6 +105,12 @@ class EvalQuadConfig:
   collision_margin_m: float = 0.02
   """A body collision sphere deeper than this inside the obstacle ESDF counts as a collision."""
   noisy_camera: bool = True
+  camera_off: bool = False
+  cam_fault: tuple[float, float, float, float] | None = None
+  """Simulated mapping failure for camera actors, applied to every env: (z bias m, x shift m,
+  y shift m, noise amplitude m); see ``query_spatial_cam_map``."""
+  """Blank the camera map of a camera actor (every cell occluded), e.g. to test a policy
+  trained with ``cam_dropout_prob`` as a blind policy."""
   verify_onnx: bool = True
   record_video: bool = True
   video_path: str | None = None
@@ -473,6 +480,7 @@ def main() -> None:
       spatial_cam_chw=spatial_cam_chw,
       model_size=model_size,
       terrain_pred_dim=terrain_pred_dim,
+      gated_fusion=bool(runner_meta.get("actor_gated_fusion", False)),
     )
   else:
     gru_dim = int(runner_meta.get("actor_gru_dim", 256))
@@ -546,6 +554,14 @@ def main() -> None:
   vel_err_cnt = torch.zeros(num_envs, device=device)
   vel_err_warmup = 40
 
+  cam_fault_t = (
+    torch.tensor([cfg.cam_fault], device=device, dtype=torch.float32).expand(
+      num_envs, 4
+    )
+    if cfg.cam_fault is not None
+    else None
+  )
+
   frames: list[np.ndarray] = []
   infer_times_ms: list[float] = []
   steps_run = 0
@@ -568,7 +584,14 @@ def main() -> None:
           ray_lut,
           nominal_base_height=spec.nominal_base_height,
           corrupt=cfg.noisy_camera,
+          fault=cam_fault_t,
         )
+        if cfg.camera_off:
+          cam_scan = blank_spatial_cam_scan(
+            cam_scan,
+            torch.ones(num_envs, dtype=torch.bool, device=device),
+            spec.nominal_base_height,
+          )
       else:
         clean_cam = terrain_map.query_yaw_grid(root_pos, root_quat, cam_offsets)
         cam_scan = (
@@ -738,6 +761,8 @@ def main() -> None:
       "success_radius_m": cfg.success_radius_m if goal_trials else None,
       "collision_margin_m": cfg.collision_margin_m,
       "noisy_camera": cfg.noisy_camera,
+      "camera_off": cfg.camera_off,
+      "cam_fault": list(cfg.cam_fault) if cfg.cam_fault is not None else None,
     },
     "overall": overall,
     "by_terrain": by_terrain,

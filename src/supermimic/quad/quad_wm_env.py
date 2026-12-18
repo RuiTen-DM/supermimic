@@ -15,6 +15,7 @@ from supermimic.quad.robots import QuadRobotSpec
 from supermimic.quad.terrain_map import (
   CameraRayOcclusionLUT,
   DifferentiableTerrainMap,
+  blank_spatial_cam_scan,
   corrupt_head_camera_scan,
   make_grid_xy_offsets,
 )
@@ -39,6 +40,11 @@ class QuadRewardCfg:
   ang_vel_xy_penalty: float = 0.05
   vert_vel_penalty: float = 0.25
   swing_clearance_penalty: float = 10.0
+  swing_clearance_target_stairs: float | None = None
+  """Override the robot's ``target_swing_clearance_stairs`` (Go2: 0.10 m) on stair tasks."""
+  swing_clearance_lookahead_m: float = 0.0
+  """> 0: a swinging foot must also clear the terrain this far ahead of it (along its horizontal
+  velocity), so the clearance target sees a stair edge before the foot is over it."""
   stance_slip_penalty: float = 0.35
   obstacle_margin_m: float = 0.32
   obstacle_margin_penalty: float = 18.0
@@ -94,6 +100,8 @@ class QuadWorldModelEnv:
     if terrain_target and not self.use_spatial_perception:
       raise ValueError("terrain_target needs a stairs/avoid task with the spatial world-model map.")
     self.terrain_target = terrain_target
+    self.cam_off: torch.Tensor | None = None
+    self.cam_fault: torch.Tensor | None = None
     self.rcfg = reward_cfg
     self.termination_softness = termination_softness
     self.dt = representation.dt
@@ -161,6 +169,8 @@ class QuadWorldModelEnv:
       self.wm_scan_dim = 0
       self.cam_scan_dim = 0
       self.target_clearance = spec.target_swing_clearance_flat
+    if is_stairs and reward_cfg.swing_clearance_target_stairs is not None:
+      self.target_clearance = float(reward_cfg.swing_clearance_target_stairs)
     if not actor_uses_cam:
       self.cam_scan_dim = 0
       self.spatial_cam_chw = None
@@ -177,7 +187,7 @@ class QuadWorldModelEnv:
     )
 
   def query_scans(
-    self, aux_state: torch.Tensor, corrupt_cam: bool = True
+    self, aux_state: torch.Tensor, corrupt_cam: bool = True, fault: torch.Tensor | None = None
   ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(wm_scan [B, D_wm], cam_scan [B, D_cam])`` at ``aux_state``."""
     b = aux_state.shape[0]
@@ -198,6 +208,7 @@ class QuadWorldModelEnv:
         self.ray_lut,
         nominal_base_height=self.spec.nominal_base_height,
         corrupt=corrupt_cam,
+        fault=fault,
       )
       return wm_scan, cam_scan
 
@@ -249,8 +260,21 @@ class QuadWorldModelEnv:
     else:
       self.goal_w = self.aux_state.new_zeros((self.aux_state.shape[0], 3))
       self.cmd = batch["cmd"].detach()
-    self.wm_scan, self.cam_scan = self.query_scans(self.aux_state, corrupt_cam=True)
+    self.cam_off = batch["cam_off"].detach() if "cam_off" in batch.keys() else None
+    self.cam_fault = batch["cam_fault"].detach() if "cam_fault" in batch.keys() else None
+    self.wm_scan, self.cam_scan = self.query_scans(
+      self.aux_state, corrupt_cam=True, fault=self.cam_fault
+    )
+    self.cam_scan = self.blank_cam_scan(self.cam_scan, self.cam_off)
     return self.get_observations()
+
+  def blank_cam_scan(self, cam_scan: torch.Tensor, off: torch.Tensor | None) -> torch.Tensor:
+    """Blank the actor camera map where ``off`` (camera dropout); see ``blank_spatial_cam_scan``."""
+    if off is None or cam_scan.shape[-1] == 0:
+      return cam_scan
+    if self.spatial_cam_chw is None:
+      raise ValueError("Camera dropout needs the 3-channel spatial camera map.")
+    return blank_spatial_cam_scan(cam_scan, off, self.spec.nominal_base_height)
 
   def get_observations(self) -> TensorDict:
     proprio = self.representation.synth_proprio(
@@ -292,7 +316,10 @@ class QuadWorldModelEnv:
       self.aux_state, self.rep_state, self.cmd, actions, self.last_actions, clear_s, norm_s, fwd_w
     )
     self.last_actions = actions
-    self.wm_scan, self.cam_scan = self.query_scans(self.aux_state, corrupt_cam=True)
+    self.wm_scan, self.cam_scan = self.query_scans(
+      self.aux_state, corrupt_cam=True, fault=self.cam_fault
+    )
+    self.cam_scan = self.blank_cam_scan(self.cam_scan, self.cam_off)
     return self.get_observations(), rewards, term_prob
 
   def _compute_term_and_esdf(
@@ -418,7 +445,14 @@ class QuadWorldModelEnv:
     foot_speed_xy = torch.sqrt(feet_vel_w[..., 0] ** 2 + feet_vel_w[..., 1] ** 2 + 1e-6)
 
     moving_mask = (cmd_speed > 0.08).float().unsqueeze(-1)
-    clearance_deficit = F.relu(self.target_clearance - foot_clear)
+    swing_clear = foot_clear
+    if rc.swing_clearance_lookahead_m > 0.0:
+      dir_xy = (feet_vel_w[..., :2] / foot_speed_xy.unsqueeze(-1)).detach()
+      ahead_z = self.terrain_map.query_points(
+        feet_pos_w[..., :2] + rc.swing_clearance_lookahead_m * dir_xy
+      )
+      swing_clear = (feet_pos_w[..., 2] - torch.maximum(stair_z, ahead_z)) - self.spec.foot_radius
+    clearance_deficit = F.relu(self.target_clearance - swing_clear)
     pen_clearance = rc.swing_clearance_penalty * (
       moving_mask * foot_speed_xy * (clearance_deficit**2)
     ).sum(dim=-1)

@@ -14,6 +14,7 @@ from tensordict import TensorDict
 
 from supermimic.learners.wm_learner import WorldModelLearnerCfg
 from supermimic.models import build_mlp
+from supermimic.quad.env_cfgs import QuadTrainEnvOverrides
 from supermimic.quad.quad_exporter import export_quad_actor_onnx
 from supermimic.quad.quad_learners import (
   AnyQuadActor,
@@ -61,6 +62,19 @@ class QuadRunnerCfg:
   actor_perception: Literal["camera", "none"] = "camera"
   """``none`` trains a blind (proprio + cmd + GRU) actor; the world model and critic keep the
   privileged terrain map. Set ``policy.terrain_pred_weight > 0`` to add the terrain head."""
+  cam_dropout_prob: float = 0.0
+  cam_fault_probs: tuple[float, float] = (0.0, 0.0)
+  """Camera actors only: per-episode share of (offset, noisy) mapping-failure modes, after Miki et
+  al. 2022 (who use 0.3 / 0.1). Offset: constant height bias +/- cam_fault_z_m and xy shift
+  +/- cam_fault_xy_m; noisy: per-cell noise of amplitude cam_fault_noise_m plus outliers."""
+  cam_fault_z_m: float = 0.10
+  cam_fault_xy_m: float = 0.06
+  cam_fault_noise_m: float = 0.08
+  actor_gated_fusion: bool = False
+  """Gate the camera embedding with a sigmoid of the GRU state before the action decoder (the
+  attentional gate of Miki et al. 2022), so the policy can learn to discount a bad map."""
+  """Camera actors only: share of episodes in which the actor's camera map is blanked (every
+  cell reads as occluded), in the real env and in imagination, so one policy also walks blind."""
 
   buffer_size: int = 240
   max_iterations: int = 3500
@@ -91,6 +105,8 @@ class QuadRunnerCfg:
   )
   policy: QuadPolicyLearnerCfg = field(default_factory=QuadPolicyLearnerCfg)
   rewards: QuadRewardCfg = field(default_factory=QuadRewardCfg)
+  train_env: QuadTrainEnvOverrides = field(default_factory=QuadTrainEnvOverrides)
+  """Training-only env changes (commands, curriculum, terrain mix); applied by ``train_quad.py``."""
 
 
 def count_parameters(module: torch.nn.Module) -> int:
@@ -263,6 +279,12 @@ class QuadSuperMimicRunner:
       device=self.device,
     )
     self.actor_uses_cam = self.wm_env.cam_scan_dim > 0
+    self.cam_dropout = float(self.cfg.cam_dropout_prob)
+    if self.cam_dropout > 0.0 and (not self.actor_uses_cam or self.wm_env.spatial_cam_chw is None):
+      raise ValueError("cam_dropout_prob > 0 needs a camera actor with the spatial camera map.")
+    self.cam_faults = sum(self.cfg.cam_fault_probs) > 0.0
+    if self.cam_faults and (not self.actor_uses_cam or self.wm_env.spatial_cam_chw is None):
+      raise ValueError("cam_fault_probs needs a camera actor with the spatial camera map.")
     if torch.cuda.is_available() and torch.device(self.device).type == "cuda":
       self.wm_env.step = torch.compile(self.wm_env.step)
       self.wm_env.reset = torch.compile(self.wm_env.reset)
@@ -277,6 +299,7 @@ class QuadSuperMimicRunner:
         spatial_cam_chw=self.wm_env.spatial_cam_chw,
         model_size=self.cfg.model_size,
         terrain_pred_dim=self.wm_env.terrain_target_dim,
+        gated_fusion=self.cfg.actor_gated_fusion,
       ).to(self.device)
       critic_dims = preset.critic_hidden_dims
     else:
@@ -329,6 +352,10 @@ class QuadSuperMimicRunner:
       schema["goal_w"] = FieldSpec(3)
     if self.actor_uses_cam:
       schema["cam_scan"] = FieldSpec(self.wm_env.cam_scan_dim)
+    if self.cam_dropout > 0.0:
+      schema["cam_off"] = FieldSpec(dtype=torch.bool)
+    if self.cam_faults:
+      schema["cam_fault"] = FieldSpec(4)
 
     self.replay_buffer = ReplayBuffer(
       schema=schema,
@@ -346,9 +373,30 @@ class QuadSuperMimicRunner:
     self._actor_hidden = torch.zeros(
       (self.env.num_envs, self.actor.gru_hidden_dim), device=self.device
     )
+    self._cam_off = torch.rand(self.env.num_envs, device=self.device) < self.cam_dropout
+    self._cam_fault = self._sample_cam_fault(self.env.num_envs)
     self._pending_norms: list[
       tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ] = []
+
+  def _sample_cam_fault(self, n: int) -> torch.Tensor:
+    """Per-episode mapping-failure parameters ``[n, 4]`` (z bias, x shift, y shift, noise)."""
+    out = torch.zeros((n, 4), device=self.device)
+    if not self.cam_faults:
+      return out
+    p_off, p_noisy = self.cfg.cam_fault_probs
+    u = torch.rand(n, device=self.device)
+    is_off = u < p_off
+    is_noisy = (u >= p_off) & (u < p_off + p_noisy)
+
+    def sym() -> torch.Tensor:
+      return torch.rand(n, device=self.device) * 2.0 - 1.0
+
+    out[:, 0] = torch.where(is_off, sym() * self.cfg.cam_fault_z_m, out[:, 0])
+    out[:, 1] = torch.where(is_off, sym() * self.cfg.cam_fault_xy_m, out[:, 1])
+    out[:, 2] = torch.where(is_off, sym() * self.cfg.cam_fault_xy_m, out[:, 2])
+    out[:, 3] = torch.where(is_noisy, torch.full_like(out[:, 3], self.cfg.cam_fault_noise_m), out[:, 3])
+    return out
 
   def _load_warmstart(self, ckpt_dir: Path) -> None:
     wm_path = ckpt_dir / "world_model.pt"
@@ -372,7 +420,11 @@ class QuadSuperMimicRunner:
 
       aux_state = self.representation.extract_aux_state(curr_states)
       if self.actor_uses_cam:
-        _, cam_scan = self.wm_env.query_scans(aux_state, corrupt_cam=True)
+        _, cam_scan = self.wm_env.query_scans(
+          aux_state, corrupt_cam=True, fault=self._cam_fault if self.cam_faults else None
+        )
+        if self.cam_dropout > 0.0:
+          cam_scan = self.wm_env.blank_cam_scan(cam_scan, self._cam_off)
       else:
         cam_scan = clean_proprio.new_zeros((clean_proprio.shape[0], 0))
       noisy_proprio = self.representation.add_proprio_noise(clean_proprio)
@@ -406,10 +458,20 @@ class QuadSuperMimicRunner:
         fields["goal_w"] = goal_w
       if self.actor_uses_cam:
         fields["cam_scan"] = cam_scan
+      if self.cam_dropout > 0.0:
+        fields["cam_off"] = self._cam_off.clone()
+      if self.cam_faults:
+        fields["cam_fault"] = self._cam_fault.clone()
       self.replay_buffer.insert(TensorDict(fields, batch_size=[self.env.num_envs]))
 
       reset_mask = dones.bool().unsqueeze(-1)
       self._actor_hidden = torch.where(reset_mask, torch.zeros_like(next_h), next_h)
+      if self.cam_dropout > 0.0:
+        redraw = torch.rand_like(self._cam_off, dtype=torch.float32) < self.cam_dropout
+        self._cam_off = torch.where(dones.bool(), redraw, self._cam_off)
+      if self.cam_faults:
+        fresh = self._sample_cam_fault(self.env.num_envs)
+        self._cam_fault = torch.where(dones.bool().unsqueeze(-1), fresh, self._cam_fault)
 
       self._pending_norms.append(
         (

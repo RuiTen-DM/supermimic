@@ -11,6 +11,7 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.tasks.registry import load_env_cfg
 
 import supermimic.tasks
+from supermimic.quad.env_cfgs import apply_train_env_overrides
 from supermimic.quad.quad_runner import QuadRunnerCfg, QuadSuperMimicRunner
 from supermimic.scripts.train_utils import create_env, setup_device
 
@@ -48,6 +49,7 @@ def main() -> None:
   robot_name, mode = supermimic.tasks.QUAD_TASK_SPECS[chosen_task]
   device = setup_device(args.device)
   print(f"[INFO] Building quadruped environment: {chosen_task} ({args.num_envs} envs on {device})")
+  apply_train_env_overrides(args.env, args.runner.train_env)
   env = create_env(args.env, args.num_envs, device)
 
   runner = QuadSuperMimicRunner(
