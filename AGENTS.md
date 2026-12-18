@@ -126,10 +126,17 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python src/supermimic/scripts/train_quad.py Sup
 ```
 Stairs-task terrain names are misleading: `stairs_up_moderate` / `stairs_up_steep` are pyramids with the spawn on top (the robot descends first), `stairs_down_inv` is a pit (the robot ascends first).
 
-### Train the Recommended Robust Camera Stair Policy (Round 4/5 result)
-Medium camera actor, config D (training env overrides below), gated camera fusion, per-episode map faults and camera dropout, no terrain head. About 39 min on the L40S, alone on the GPU (it needs about 30 GB). See §6 "Round 4 summary" and "Round 5 summary" for why.
+### Train the Recommended Robust Camera Stair Policy (Rounds 4–6)
+Medium camera actor with config D (the training env overrides below), gated camera fusion, per-episode map faults and camera dropout. About 39 min on the L40S, alone on the GPU (it needs about 30 GB). §6 "Round 4 summary", "Round 5 summary" and "Round 6 summary" explain the choices.
 
-Training seeds of this recipe differ a lot: 17 cm pit ascent within 8 s ranged from 2 to 18 of 24 over 4 seeds. Train 3–4 seeds (`--env.seed N`), pick one on eval seeds 0–2, and confirm it on held-out eval seeds 3–5 (command below). The current deployment checkpoint is seed 4, `2026-12-18_11-58-43`.
+**Deployment checkpoint:** `r6_camGFT003drop_D_s7` (`2026-12-18_18-27-08`), trained with the command below plus `--runner.policy.terrain-pred-weight 0.03 --env.seed 7`.
+
+**Train many seeds and pick one.** Training seeds of this recipe differ much more than the recipe variants do. Over 8 seeds per variant, the 17 cm pit ascent with 15 s ranged from 0 to 24 of 24, and the 12 cm pit with the camera off from 5 to 23 of 24. The two abilities are uncorrelated across seeds, and the terrain head (0 or 0.03) makes no difference on average. To get a policy good on both:
+- train about 8 seeds (`--env.seed N`);
+- screen them on eval seeds 0–2 against the targets in §6 Round 6;
+- confirm the pick on held-out eval seeds 3–5 (commands below).
+
+Only 1 of 16 seeds met both targets.
 ```bash
 CUDA_VISIBLE_DEVICES=0 .venv/bin/python src/supermimic/scripts/train_quad.py SuperMimic-Quad-Stairs-Go2 \
   --num-envs 2048 --runner.max-iterations 12000 --runner.model-size medium --runner.actor-perception camera \
@@ -143,9 +150,12 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python src/supermimic/scripts/train_quad.py Sup
 - `--runner.cam-fault-probs OFFSET,NOISY`: share of episodes with a shifted / offset map (`cam_fault_z_m` 0.10, `cam_fault_xy_m` 0.06) and with a noisy map (`cam_fault_noise_m` 0.08 plus 5 % outliers).
 - `--runner.cam-dropout-prob P`: share of episodes with a blank map, so the policy also walks without the camera.
 - `--runner.actor-gated-fusion True`: `sigmoid(MLP(GRU output))` gate on the camera embedding.
-- `--runner.policy.terrain-pred-weight W`: on a camera actor, `W > 0` strengthens the blind fallback but costs 17 cm ascent.
+- `--runner.policy.terrain-pred-weight W`: on a camera actor, W = 0.1 strengthens the blind fallback but costs 17 cm ascent (Round 4). W = 0.03 and W = 0 come out the same over 8 seeds each (Round 6).
 - None of these change the ONNX inputs. Check a camera checkpoint with `scripts/eval_camera_robustness.sh <run dir>`.
-- Held-out check of a picked seed, for `s` in 3, 4, 5: `eval_quad.py SuperMimic-Quad-Stairs-Go2 --checkpoint-dir <run> --seed s --verify-onnx False --summary-path <run>/heldout/eval_suite_seed<s>.json`, plus the 15 s pit test with `--terrain-cols 2, --terrain-levels 2,3 --num-steps 750` and `--summary-path <run>/heldout/pit15s_seed<s>.json`.
+- Held-out check of a picked seed, for `s` in 3, 4, 5:
+  - suite: `eval_quad.py SuperMimic-Quad-Stairs-Go2 --checkpoint-dir <run> --seed s --verify-onnx False --summary-path <run>/heldout/eval_suite_seed<s>.json`;
+  - 15 s pit test: add `--terrain-cols 2, --terrain-levels 2,3 --num-steps 750 --summary-path <run>/heldout/pit15s_seed<s>.json`;
+  - camera off and map 8 cm low: `--terrain-cols 2,3 --terrain-levels 2,3` with `--camera-off True` or `--cam-fault -0.08,0,0,0`, into `<run>/heldout/robust/{camoff,zdn8}_seed<s>.json`.
 
 ### Training-Only Env Overrides (`--runner.train-env.*`, Stairs / Flat tasks)
 Applied by `train_quad.py` before the env is built and saved in `run_config.json` (`runner_cfg.train_env`); evaluation always uses the task's play config. Defaults change nothing.
@@ -185,7 +195,8 @@ Results (batch 1). GPU compute and host latency come from `trtexec`. The loop st
 
 | Model | Actor params | GPU compute median / p99 (ms) | Host latency median (ms) | Loop step median / p99 (ms) | FP16 engine | Max action diff (mean) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Stairs camera medium, recommended (`2026-12-18_11-58-43`), FP16 | 3.55 M | 0.61 / 0.62 | 0.63 | 0.84 / 1.07 | 7.8 MB | 8.8e-3 (9.5e-4) |
+| Stairs camera medium, recommended (`2026-12-18_18-27-08`, Round 6), FP16 | 3.55 M | 0.61 / 0.61 | 0.63 | 0.85 / 1.32 | 7.8 MB | 9.4e-3 (9.9e-4) |
+| Stairs camera medium, Round 5 pick (`2026-12-18_11-58-43`), FP16 | 3.55 M | 0.61 / 0.62 | 0.63 | 0.84 / 1.07 | 7.8 MB | 8.8e-3 (9.5e-4) |
 | same, FP32 (TF32 allowed) | | 0.66 / 0.67 | 0.68 | 0.87 / 1.08 | 14.3 MB | 2.6e-3 (4.6e-5) |
 | Stairs camera medium, fallback (`2026-12-17_23-30-42`), FP16 | 3.55 M | 0.61 / 0.62 | 0.63 | 0.84 / 1.04 | 7.8 MB | 6.1e-3 (9.4e-4) |
 | Stairs camera large (`2026-12-18_01-02-35`), FP16 | 10.68 M | 0.99 / 0.99 | 1.01 | 1.23 / 1.56 | 21.6 MB | 2.4e-2 (1.5e-3) |
@@ -764,7 +775,7 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   2. The terrain-head trade-off from Round 4 holds with 4 seeds per arm. Head 0.03 gives a better camera-off fallback (64 % vs 46 %), fewer failed descents with a high map (84 % vs 73 %), and faster walking (speed ratio 0.88 vs 0.83), at the cost of 17 cm ascent.
   3. Seed variance is larger than the difference between recipes. Within camGFdrop, the 17 cm pit within 8 s ranged from 2 to 18 of 24 on held-out seeds. Seed 4 is as good on held-out seeds 3–5 (18 / 24 within 8 s, 24 / 24 within 15 s) as on seeds 0–2 (22 / 24, 24 / 24), so its lead is not an artefact of picking on seeds 0–2. Training four seeds and picking one costs about 2.5 h on the L40S.
   4. The 0.20 m training step cap is a negative result. The pit curriculum stops at about 11–12 cm steps either way, so the cap only thins out the 13–17 cm rows.
-- Recommended Stairs-Go2 policy for the Orin Nano: `r5_camGFdrop_D_s4` (`2026-12-18_11-58-43`, `policy_quad_deploy.onnx` in that run dir).
+- Recommended Stairs-Go2 policy for the Orin Nano: `r5_camGFdrop_D_s4` (`2026-12-18_11-58-43`, `policy_quad_deploy.onnx` in that run dir). (Superseded by Round 6: `r6_camGFT003drop_D_s7`, which also walks without the camera.)
   - Model: medium camera actor, 3.55 M parameters with the gate. ONNX inputs are unchanged (`proprio`, `cmd`, `cam_scan`, `h_in`).
   - Recipe: §4 "Train the Recommended Robust Camera Stair Policy" with `--env.seed 4`.
   - Eval seeds 0–5 (n = 48 per cell): overall 98–99 %, no falls, 17 cm steep descent 48 / 48. 17 cm pit ascent: 40 / 48 (83 %) within 8 s and 48 / 48 within 15 s, median about 6 s.
@@ -785,12 +796,85 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
 - After the fix, the recommended medium camera actor runs one 50 Hz control step in 0.84 ms (median) / 1.07 ms (p99) from Python, of which 0.61 ms is GPU compute. Over a recorded 17 cm pit climb its FP16 actions stay within 8.8e-3 of FP32 ONNX Runtime with the GRU state fed back.
 - Not done yet: closed-loop test on the robot, and checking the onboard elevation map against the training fault model.
 
-### 2026-12-18 — Round 6 (running): more seeds to find one policy that climbs 17 cm and also walks without the camera
+### 2026-12-18 — Round 6: more seeds to find one policy that climbs 17 cm and also walks without the camera (15:09–21:18)
 - Why: no Round 5 seed is good on both. camGFdrop s4 climbs the 17 cm pit (24 / 24 with 15 s) but manages the 12 cm pit with the camera off in only 21 %. The seeds with the best camera-off fallback (camGFdrop s2 83 %, camGFT003drop s4 79 %) climb 17 cm slowly. Seed-to-seed spread is larger than the recipe difference, so more seeds of both recipes are the cheapest way to look for one.
 - Queue (started 15:09, same server runner, camera jobs alone, about 46 min per job including eval), interleaved: `r6_camGFdrop_D_s{5,6,7,8}` and `r6_camGFT003drop_D_s{5,6,7,8}`. Same arguments as the Round 5 runs except `--env.seed`.
 - Each run gets the seeded suite, the 15 s pit test and the local camera robustness eval. Candidates then get held-out eval seeds 3–5 (suite, 15 s pit, and camera off).
 - Target, on eval seeds 0–2: 17 cm pit with 15 s at least 16 / 24, 12 cm pit with the camera off at least 20 / 24, and with the map 8 cm low at least 20 / 24.
 - 15:45: the server code was updated to the TensorRT-safe q / k / v split (§4 "Deploy and Benchmark on the Jetson Orin Nano"). The split gives the same values, so training is unaffected. `r6_camGFdrop_D_s5` was already running and exported the old graph; it was re-exported on the server at 15:56, with the other camera runs.
+- Add-on (16:28), at the end of the queue: `r6_ft_s4_drop{04,06}`. Each fine-tunes the best 17 cm climber (camGFdrop s4, `2026-12-18_11-58-43`) for 6000 iters, with camera dropout raised to 0.4 / 0.6 to strengthen its blind fallback. The actor and the world model are warm-started (`--runner.warmstart-dir <s4 run> --runner.warmstart-actor True`); the critic and the curriculum start fresh.
+- Results (eval seeds 0–2; robustness rows: pit L2 / L3, steep L2 / L3, falls in brackets):
+  - `r6_camGFdrop_D_s5` (`2026-12-18_15-10-08`): overall 91 [87, 94], no falls, steep 100 / 100, pit L2 / L3 96 / 0 (15 s: 100 / 0), speed ratio 0.82. Camera off 75 / 0, 100 / 46 (12); map 8 cm low 71 / 0, 100 / 100; map 8 cm high 100 / 0 (4), 100 / 88 (4). It does not climb the 17 cm pit at all, even with 15 s.
+  - `r6_camGFT003drop_D_s5` (`2026-12-18_15-47-53`): overall 90 [86, 93], no falls, steep 100 / 100, pit L2 / L3 83 / 0 (15 s: 83 / 0), speed ratio 0.88. Camera off 29 / 0 (4), 100 / 100; map 8 cm low 50 / 0, 100 / 100; map 8 cm high 100 / 0, 100 / 92 (4). Weak on both axes.
+  - `r6_camGFdrop_D_s6` (`2026-12-18_16-30-07`): overall 93 [89, 95], 1 % falls, steep 100 / 100, pit L2 / L3 96 / 17 (15 s: 96 / 33), speed ratio 0.80. Pit level at the end 4.2, top-two share 7 %. Camera off 96 (4) / 0 (8), 100 / 88 (12); map 8 cm low 100 / 4 (8), 100 / 100; map 8 cm high 71 / 8 (4), 100 / 100. The best camera-off fallback of any camGFdrop seed (12 cm pit 96 %), but it climbs the 17 cm pit only slowly (33 % with 15 s).
+  - `r6_camGFT003drop_D_s6` (`2026-12-18_17-10-19`): overall 93 [89, 95], 1 % falls, steep 100 / 83, pit L2 / L3 92 / 38 (15 s: 100 / 58), speed ratio 0.87. Camera off 54 / 0, 83 (4) / 17 (62); map 8 cm low 62 / 0, 100 / 71 (25); map 8 cm high 100 / 29 (12), 96 / 79 (4). Its 17 cm descents fall often with the camera off (62 %) or with a low map (25 %).
+  - `r6_camGFdrop_D_s7` (`2026-12-18_17-48-57`): overall 91 [87, 94], 1 % falls, steep 100 / 96, pit L2 / L3 100 / 0 (15 s: 100 / 33), speed ratio 0.84. Camera off 83 / 0 (4), 100 / 79 (12); map 8 cm low 71 / 0 (8), 100 / 100; map 8 cm high 100 / 4 (21), 83 (17) / 71 (21). Slow on 17 cm and falls often with a high map.
+  - **`r6_camGFT003drop_D_s7` (`2026-12-18_18-27-08`, `--env.seed 7`)**: overall 96 [93, 98], no falls, steep 100 / 100, pit L2 / L3 100 / 50 (median 6.6 s; 15 s: 100 / 100, median 8.2 s, no falls), speed ratio 0.86. Pit level at the end 5.0, top-two share 25 %. Camera off 88 / 8, 96 (4) / 88 (12); map 8 cm low 100 / 17, 100 / 100; map 8 cm high 100 / 42 (8), 100 / 100; noisy 100 / 33; shifted 6 cm forward 100 / 38. **First seed that meets the Round 6 target** (17 cm with 15 s 24 / 24, camera off 21 / 24, low map 24 / 24).
+    - Held-out eval seeds 3–5 (local, `heldout/` and `heldout/robust/`):
+      - overall 276 / 288 (96 %);
+      - 17 cm pit 12 / 24 within 8 s, 22 / 24 within 15 s (1 fall);
+      - camera off: 12 cm pit 21 / 24, 17 cm steep descent 21 / 24 (3 falls);
+      - map 8 cm low: 12 cm pit 24 / 24.
+      - The target holds on the held-out seeds.
+    - The same held-out protocol for comparison:
+      - camGFdrop s4: 17 cm with 15 s 24 / 24, but camera off 6 / 24;
+      - camGFdrop s6: 17 cm 5 / 24, camera off 23 / 24.
+    - Orin Nano, TensorRT FP16: 0.61 ms GPU compute, 0.85 / 1.32 ms per Python control step (median / p99). Largest action difference to ONNX Runtime over a 363-step recorded 17 cm climb: 9.4e-3.
+  - `r6_camGFdrop_D_s8` (`2026-12-18_19-05-51`): overall 93 [89, 95], no falls, steep 100 / 96, pit L2 / L3 100 / 17 (15 s: 100 / 50), speed ratio 0.91. Camera off 88 / 0, 100 / 83 (12); map 8 cm low 100 / 0, 100 / 100; map 8 cm high 100 / 46, 100 / 88 (4). A near miss: fallback and low map pass (21 / 24, 24 / 24), but the 17 cm pit with 15 s is 12 / 24.
+  - `r6_camGFT003drop_D_s8` (`2026-12-18_19-43-57`): overall 94 [91, 97], no falls, steep 100 / 100, pit L2 / L3 100 / 33 (15 s: 100 / 62), speed ratio 0.86. Camera off 96 / 4 (4), 100 / 75 (8); map 8 cm low 88 / 0, 100 / 100; map 8 cm high 100 / 4 (4), 92 / 75. A near miss on 17 cm (15 / 24 with 15 s); fallback 23 / 24 and low map 21 / 24 pass.
+    - Held-out eval seeds 3–5: overall 269 / 288 (93 %), 17 cm pit 6 / 24 within 8 s and 12 / 24 within 15 s, camera off 12 cm pit 23 / 24, map 8 cm low 23 / 24. It misses the 17 cm target on held-out seeds as well.
+- Queue bug with the warm-started jobs (fixed in `scripts/campaign_queue.sh`):
+  - The queue took the first `logs/<task>/<ts>` it found in the training log. For a warm-started job that is the `Warm-started ... from <s4 run>` line.
+  - So `r6_ft_s4_drop04` was evaluated in the s4 dir (`2026-12-18_11-58-43`) instead of its own dir `2026-12-18_20-22-39`, and `r6_ft_s4_drop06` went the same way.
+  - The s4 dir's seeds 0–2 suite, 15 s pit, probe and video files are therefore re-runs of s4 from 20:42 and later: overall 100 %, 17 cm pit 23 / 24 within 8 s, 24 / 24 within 15 s. The numbers logged above are from the first run.
+  - The queue now reads the run dir from the `Starting QuadSuperMimic loop ... -> logs/<task>/<ts>` line. The queue was stopped after the last job, and `campaign/r6_ft_eval.sh` evaluates the real fine-tune dirs.
+
+- Fine-tunes of camGFdrop s4 with more camera dropout (warm start, 6000 iters, real run dirs; eval seeds 0–2):
+  - `r6_ft_s4_drop04` (`2026-12-18_20-22-39`, dropout 0.4):
+    - overall 93 [90, 96], 1 % falls, speed ratio 0.91;
+    - 17 cm pit 6 / 24 within 8 s, 13 / 24 within 15 s;
+    - camera off: 12 cm pit 24 / 24, 17 cm steep descent 24 / 24;
+    - map 8 cm low: 12 cm pit 21 / 24.
+    - It gained the blind fallback (s4: 5 / 24) but lost most of s4's 17 cm climbing (24 / 24 → 13 / 24).
+  - `r6_ft_s4_drop06` (`2026-12-18_20-42-17`, dropout 0.6):
+    - overall 92 [89, 95];
+    - 17 cm pit 3 / 24 within 8 s and 0 / 24 within 15 s; in the nominal robustness run, 21 % of the 17 cm pit trials fell;
+    - camera off 12 cm pit 18 / 24; map 8 cm low 16 / 24.
+    - Worse on every axis.
+  - More dropout on top of a good climber trades its climbing for fallback. It does not keep both.
+- The curriculum probes of the Round 6 runs were skipped: the ones the queue ran next to a camera job hit the usual Warp OOM, and the probe does not help with picking seeds.
+
+#### Round 6 summary (2026-12-18 21:30)
+- 10 new runs: seeds 5–8 of both robust recipes and 2 fine-tunes. The table pools each recipe over its 8 training seeds (seeds 1–8, Rounds 4–6). Eval seeds 0–2; robustness from `robust/`; n = 192 per cell:
+
+| Recipe (8 seeds) | Overall | 17 cm pit within 8 s | 17 cm pit within 15 s | 12 cm pit, camera off | 12 cm pit, map 8 cm low | 17 cm descent, map 8 cm high |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| gate + faults + dropout, no head | 93 [92, 94] | 47 / 192 | 49 % [42, 56] | 66 % | 89 % | 80 % |
+| gate + faults + dropout + head 0.03 | 93 [92, 94] | 46 / 192 | 52 % [45, 59] | 65 % | 82 % | 85 % |
+
+- Findings:
+  1. With 8 seeds each, the two recipes are the same. Round 5's lead for the no-head recipe on 17 cm (69 % vs 49 % with 4 seeds) came mostly from one seed, camGFdrop s4.
+  2. Training seed decides everything. Per seed, the 17 cm pit with 15 s ranged from 0 to 24 of 24, and the camera-off 12 cm pit from 5 to 23 of 24. Across the 16 seeds the two are uncorrelated (Spearman −0.03), so there is no built-in trade-off between climbing and the blind fallback. A seed good at both is simply rare.
+  3. One seed meets all three targets: `r6_camGFT003drop_D_s7`. Two more were near misses (camGFdrop s8: 17 cm 12 / 24; camGFT003drop s8: 15 / 24). On held-out eval seeds 3–5, s7 still meets the targets, and camGFT003drop s8 does not (12 / 24).
+  4. Fine-tuning the best climber with more dropout traded climbing for fallback (above).
+- Recommended Stairs-Go2 policy for the Orin Nano: **`r6_camGFT003drop_D_s7` (`2026-12-18_18-27-08`)**. It is a medium camera actor (3.55 M parameters) with ONNX inputs `proprio`, `cmd`, `cam_scan`, `h_in`, and its ONNX already uses the TensorRT-safe graph.
+
+| Eval seeds 0–5 (n = 48 per cell) | `r6_camGFT003drop_D_s7` | `r5_camGFdrop_D_s4` (Round 5 pick) |
+| :--- | :--- | :--- |
+| Overall (n = 576) | 552 / 576 (96 %), no falls | 568 / 576 (99 %), no falls |
+| 17 cm pit within 8 s | 24 / 48 | 40 / 48 |
+| 17 cm pit within 15 s | 46 / 48 (1 fall) | 48 / 48 |
+| 12 cm pit, camera off | 42 / 48 | 11 / 48 |
+| 17 cm steep descent, camera off | 42 / 48 (6 falls) | 46 / 48 (1 fall) |
+| 12 cm pit, map 8 cm low | 48 / 48 | 48 / 48 |
+| Speed ratio | 0.86 | 0.76 |
+
+  - On the Orin Nano (TensorRT FP16): 0.61 ms GPU compute, 0.85 / 1.32 ms per control step (median / p99). The largest action difference to ONNX Runtime over a 363-step 17 cm climb is 9.4e-3.
+  - Its weak point is speed on 17 cm steps: half of the climbs take more than 8 s (median about 8 s). s4 climbs faster (median about 6 s) but cannot climb the pit without the camera. Use s4 only where the map is known to be reliable.
+- Next steps:
+  - A closed-loop test on the Go2.
+  - Calibrate the map fault model against the onboard elevation map.
+  - If a faster climber with the same fallback is needed, screen more seeds against the targets: about 1 in 16 passed here.
 
 ### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
 The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.

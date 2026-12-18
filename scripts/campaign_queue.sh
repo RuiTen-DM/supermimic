@@ -42,7 +42,9 @@ run_job() {  # $1 name, $2.. train args
       --runner.log-interval 50 --runner.save-interval 1000 \
       --runner.archive-dir "${ARCH}" "$@" > "${tlog}" 2>&1
     local rc=$?
-    ts="$(grep -oE "logs/${TASK}/[0-9_-]+" "${tlog}" | head -1 | xargs -r basename || true)"
+    # The run dir is printed on the "Starting QuadSuperMimic loop ... -> logs/<task>/<ts>" line; earlier
+    # lines can name other run dirs (e.g. "Warm-started ... from logs/<task>/<other ts>/actor.pt").
+    ts="$(grep -E "Starting QuadSuperMimic loop" "${tlog}" | grep -oE "logs/${TASK}/[0-9_-]+" | tail -1 | xargs -r basename || true)"
     dir="logs/${TASK}/${ts}"
     if [ "${rc}" = 0 ] && [ -n "${ts}" ] && [ -f "${dir}/actor.pt" ]; then break; fi
     if grep -qiE "out of memory" "${tlog}" && [ "${attempt}" -lt 3 ]; then
