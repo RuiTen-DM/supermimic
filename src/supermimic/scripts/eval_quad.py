@@ -120,6 +120,10 @@ class EvalQuadConfig:
   """Tracking-camera elevation; steep enough to see into pits (the task default -22 deg is
   occluded by the stair blocks)."""
   video_distance_m: float = 3.5
+  record_inputs_path: str | None = None
+  """Save the actor inputs and outputs of env ``video_env`` at every step (``proprio``, ``cmd``,
+  ``cam_scan``, ``actions``, ``h_in`` at step 0) to this ``.npz``, e.g. to replay them through a
+  TensorRT engine on the Orin Nano."""
   summary_path: str | None = None
   """Defaults to ``<checkpoint_dir>/eval_summary.json``; per-env records go next to it."""
   device: str | None = None
@@ -564,6 +568,14 @@ def main() -> None:
 
   frames: list[np.ndarray] = []
   infer_times_ms: list[float] = []
+  rec_in: dict[str, list[np.ndarray]] = {
+    "proprio": [],
+    "cmd": [],
+    "cam_scan": [],
+    "actions": [],
+  }
+  rec_h0: np.ndarray | None = None
+  rec_open = cfg.record_inputs_path is not None
   steps_run = 0
 
   with torch.inference_mode():
@@ -612,11 +624,19 @@ def main() -> None:
       else:
         cmd_in = fixed_twist_cmd
 
+      if rec_open and rec_h0 is None:
+        rec_h0 = h[cfg.video_env].float().cpu().numpy()
       t0 = time.perf_counter()
       actions, h = actor(proprio, cmd_in, cam_scan, h)
       if device.startswith("cuda"):
         torch.cuda.synchronize()
       infer_times_ms.append((time.perf_counter() - t0) * 1000.0)
+      if rec_open:
+        v = cfg.video_env
+        rec_in["proprio"].append(proprio[v].float().cpu().numpy())
+        rec_in["cmd"].append(cmd_in[v].float().cpu().numpy())
+        rec_in["cam_scan"].append(cam_scan[v].float().cpu().numpy())
+        rec_in["actions"].append(actions[v].float().cpu().numpy())
 
       obs, _, terminated, truncated, _ = env.step(actions)
       steps_run = step_idx + 1
@@ -639,6 +659,9 @@ def main() -> None:
       ended = fell_now | term_now | trunc_now
       end_step[ended] = steps_run
       alive = active & ~ended
+      # Stop recording at the end of the recorded trial (reset or goal reached).
+      if rec_open and bool(ended[cfg.video_env] | (outcome[cfg.video_env] != RUNNING)):
+        rec_open = False
 
       pos = robot.data.root_link_pos_w
       seg = torch.norm(pos[:, :2] - last_pos[:, :2], dim=-1)
@@ -681,6 +704,18 @@ def main() -> None:
 
       if goal_trials and not bool((outcome == RUNNING).any()):
         break
+
+  if cfg.record_inputs_path is not None and rec_in["proprio"]:
+    rec_path = Path(cfg.record_inputs_path)
+    rec_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+      rec_path,
+      h0=rec_h0,
+      **{k: np.stack(v) for k, v in rec_in.items()},
+    )
+    print(
+      f"[INFO] Recorded {len(rec_in['proprio'])} steps of env {cfg.video_env} to {rec_path}"
+    )
 
   still_running = outcome == RUNNING
   outcome[still_running] = TIMEOUT

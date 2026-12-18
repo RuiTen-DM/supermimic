@@ -18,6 +18,7 @@ supermimic/
 │   ├── run_stairs_blind_round3.sh         # Round 3: 4 x 12k-iter blind medium runs ({no head, head@0.03} x 2 seeds, MAX_PARALLEL=3) + eval
 │   ├── eval_camera_robustness.sh          # Camera-actor robustness eval: pit + steep under camera off / map offset / noise / shift
 │   ├── campaign_queue.sh                  # Server job queue: train queued Stairs-Go2 jobs under a GPU-memory check, then eval + 15 s pit test + curriculum probe
+│   ├── orin/                              # Jetson tools: bench_orin.sh (TensorRT build + trtexec + replay), trt_replay.py (recurrent replay, numpy + TensorRT only), compare_replay.py (parity vs ONNX Runtime)
 │   └── run_xl_train.sh                    # Full 4000-iteration XL (24.64M) L40S training script
 ├── nav_sim/                               # [NEW] Real-time interactive MuJoCo Studio Go2 navigation arena
 │   ├── messages.py                        # Sim <-> Viewer snapshots (waypoints, WASD teleop, camera 3-ch telemetry)
@@ -337,11 +338,11 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   - `B` (commands): `--runner.train-env.cmd-lin-vel-x -0.5,1.0 --runner.train-env.cmd-rel-forward-envs 0.4`;
   - `C` (curriculum): `--runner.train-env.demote-fraction 0.3 --runner.train-env.top-keep 3 --runner.train-env.terrain-proportions 0.1,0.2,0.35,0.15,0.1,0.1` (pit share 0.25 → 0.35).
 - Queue (as of 20:40; edited while running, see `campaign/queue.log`): `r4_blind_D_s{1,2}`, `r4_blind_B_s1` (commands only), `r4_cam_D_s{1,2}` (camera actor), `r4_blind_DL1_s{1,2}` and `r4_blind_DL2_s1` (stair-edge swing clearance, below), `r4_tp01_D_s1`, `r4_tp003_D_s1` (terrain head 0.1 / 0.03), `r4_blindL_D_s1` (large blind actor), the camera variants below, `r4_camL_D_s1` (large camera actor), `r4_camDrop_D_s1` (camera + dropout 0.2), `r4_cam_D_24k_s1` (24000 iters), `r4_camGFdrop_D_s{1,2}` (gate + faults + dropout, no head), `r4_camL_D_s2`, `r4_camGFT003drop_D_s1` (as camGFTdrop with head weight 0.03). `r4_blind_C_s1` and `r4_blind_E_s1` (training step cap 0.20 m) were dropped after the first results.
-- New reward option (commit `78832a8`):
+- New reward option:
   - `--runner.rewards.swing-clearance-target-stairs` overrides the stair swing-clearance target (Go2: 0.10 m).
   - `--runner.rewards.swing-clearance-lookahead-m` makes a swinging foot also clear the terrain that far ahead of it along its horizontal velocity, so the penalty sees a riser before the foot is over it.
   - L1 = 0.12 m target / 0.06 m lookahead; L2 = 0.15 m / 0.10 m.
-- New camera-actor option (commit `713c4f0`): `--runner.cam-dropout-prob P` blanks the camera map (every cell reads as occluded) in a share P of episodes, so one policy walks with or without the camera. `eval_quad.py --camera-off True` evaluates a camera actor blind.
+- New camera-actor option: `--runner.cam-dropout-prob P` blanks the camera map (every cell reads as occluded) in a share P of episodes, so one policy walks with or without the camera. `eval_quad.py --camera-off True` evaluates a camera actor blind.
 - GPU memory: camera medium runs need about 30 GB at peak (policy BPTT through the spatial encoder) and then hold about 43 GB in PyTorch's cache. The first attempt of `r4_cam_D_s1` hit a CUDA OOM next to two blind runs, so camera jobs now need 32 GB free and train alone (about 37 min). Probes that run while a camera job holds the GPU hit a Warp OOM (`r4_blind_D_s2`, `r4_blind_B_s1`, `r4_cam_D_s{1,2}`, `r4_blind_DL2_s1`, `r4_camL_D_s1`); the first five were rerun at 02:40 while only the large camera run was training (about 3 min each), and the remaining camera runs at the end of the campaign (08:44–08:52).
 - First results (pooled eval seeds 0–2, n = 288 per run; pit 15 s n = 24 per level):
 
@@ -736,6 +737,12 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   - Measure TensorRT FP16 latency of this actor on the Orin Nano.
   - Calibrate the fault model against the real Go2 elevation map, then check the chosen policy against the measured faults.
   - To also get a strong blind fallback, train more seeds of the head-0.03 recipe or of camGFdrop and look for a seed that is good on both axes. No seed so far is: camGFdrop s4 is 21 % with the camera off, and the best fallback seeds climb 17 cm slowly.
+
+### 2026-12-18 — Round 6 (running): more seeds to find one policy that climbs 17 cm and also walks without the camera
+- Why: no Round 5 seed is good on both. camGFdrop s4 climbs the 17 cm pit (24 / 24 with 15 s) but manages the 12 cm pit with the camera off in only 21 %. The seeds with the best camera-off fallback (camGFdrop s2 83 %, camGFT003drop s4 79 %) climb 17 cm slowly. Seed-to-seed spread is larger than the recipe difference, so more seeds of both recipes are the cheapest way to look for one.
+- Queue (started 15:09, same server runner, camera jobs alone, about 46 min per job including eval), interleaved: `r6_camGFdrop_D_s{5,6,7,8}` and `r6_camGFT003drop_D_s{5,6,7,8}`. Same arguments as the Round 5 runs except `--env.seed`.
+- Each run gets the seeded suite, the 15 s pit test and the local camera robustness eval. Candidates then get held-out eval seeds 3–5 (suite, 15 s pit, and camera off).
+- Target, on eval seeds 0–2: 17 cm pit with 15 s at least 16 / 24, 12 cm pit with the camera off at least 20 / 24, and with the map 8 cm low at least 20 / 24.
 
 ### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
 The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.
