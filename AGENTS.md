@@ -9,6 +9,7 @@ This repository extends [`HybridRobotics/supermimic`](https://github.com/HybridR
 ```text
 supermimic/
 ├── AGENTS.md                              # Architecture, workflows, and Orin Nano / server guide
+├── docs/quad_status_2026-12-20.md         # Status report (Chinese): outputs, training cost, inputs, model sizes, Jetson results, deployment guide
 ├── scripts/
 │   ├── pull_logs.sh                       # Tar-over-SSH lightweight log/ONNX/MP4 pull + offline HTML builder
 │   ├── run_local_nav_sim.sh               # Standalone local Go2 interactive 3D navigation simulator launcher
@@ -17,7 +18,11 @@ supermimic/
 │   ├── run_stairs_blind_medium.sh         # Round 2: blind medium stair gait (+/- terrain head) train & seeded eval
 │   ├── run_stairs_blind_round3.sh         # Round 3: 4 x 12k-iter blind medium runs ({no head, head@0.03} x 2 seeds, MAX_PARALLEL=3) + eval
 │   ├── eval_camera_robustness.sh          # Camera-actor robustness eval: pit + steep under camera off / map offset / noise / shift
-│   ├── campaign_queue.sh                  # Server job queue: train queued Stairs-Go2 jobs under a GPU-memory check, then eval + 15 s pit test + curriculum probe
+│   ├── campaign_queue.sh                  # Server job queue: train queued Stairs-Go2 jobs under a GPU-memory check, then eval + 15 s pit test (+ robustness, screening, held-out, probe)
+│   ├── screen_seeds.py                    # Screens camera run dirs against the seed targets (17 cm pit, camera off, low map); --heldout for seeds 3-5
+│   ├── heldout_eval.sh                    # Held-out eval of one run on eval seeds 3-5 (suite, 15 s pit, camera off, map 8 cm low)
+│   ├── campaign_status.py                 # Server side of the queue watcher: new queue.log events, screening rows, stalls, STATUS line
+│   ├── watch_campaign.sh                  # Workstation-side watcher: polls the server every 2 min and prints one line per queue event
 │   ├── orin/                              # Jetson tools: bench_orin.sh (TensorRT build + trtexec + replay), trt_replay.py (recurrent replay, numpy + TensorRT only), compare_replay.py (parity vs ONNX Runtime)
 │   └── run_xl_train.sh                    # Full 4000-iteration XL (24.64M) L40S training script
 ├── nav_sim/                               # [NEW] Real-time interactive MuJoCo Studio Go2 navigation arena
@@ -219,6 +224,13 @@ Spreads envs evenly over (column × level) cells, keeps them there, runs the tra
 
 ### Server Job Queue (`scripts/campaign_queue.sh`)
 Each line of `/root/gpufree-data/campaign/queue.txt` is `name|min_free_gb|train_quad.py args`; lines can be appended while it runs. Up to `MAX_PARALLEL` (3) jobs run at once, and a job starts only when the GPU has `min_free_gb` free. Each job trains, then runs the seeded suite (seeds 0–2), a 15 s pit test (`pit15s_seed*.json`) and the curriculum probe (`probe_curriculum.json`) in its run dir. It retries twice after a CUDA OOM. State is in `campaign/state/`, the log in `campaign/queue.log`; `touch campaign/STOP` stops it after the running jobs.
+- `ROBUST_CONDS="nominal camoff zup8 zdn8 noise8 xfwd6"` (or a subset) also runs the camera robustness eval of `scripts/eval_camera_robustness.sh` for those map conditions into `<run dir>/robust/`, so seeds can be screened without a local eval.
+- `RUN_PROBE=0` skips the curriculum probe. It hits a Warp OOM when the next camera job is already training, and it does not help with picking seeds.
+- With robustness results, every job is screened (`scripts/screen_seeds.py`, `<run dir>/screen.txt`, a `<job>: screen PASS|-` line in `queue.log`). `HELDOUT_IF_PASS=1` then runs `scripts/heldout_eval.sh` on a run that passes (eval seeds 3–5 into `<run dir>/heldout/`, logged as `<job>: held-out screen …`).
+- Start it on the server from the `ws/supermimic` dir: `(ROBUST_CONDS="nominal camoff zup8 zdn8 noise8 xfwd6" RUN_PROBE=0 HELDOUT_IF_PASS=1 nohup bash /root/gpufree-data/campaign/campaign_queue.sh >> /root/gpufree-data/campaign/runner.out 2>&1 < /dev/null &)`.
+- To restart the main loop without stopping running jobs, kill only the loop process (the `campaign_queue.sh` whose parent is PID 1 and that has no `train_quad.py` child). Running jobs keep their old job code; the new loop waits for GPU memory before it starts the next one.
+- Screen any run dirs by hand: `python3 scripts/screen_seeds.py <run dirs>` (eval seeds 0–2) or `--heldout` (seeds 3–5); `--json` writes the rows.
+- Watch the queue from the workstation: `bash scripts/watch_campaign.sh` prints one line per event (job start, trained, done with its screening row, held-out result, failure, OOM, a training log idle for 20 min, queue empty) and one `STATUS` line with training progress when it starts. `WATCH_MAX_S=1560` makes it exit within about 28 min (one poll interval later), so it ends before a 30 min monitor timeout. It keeps its place in `queue.log` in `~/.cache/supermimic_watch/`.
 
 ### Evaluate a Checkpoint (seeded multi-terrain trial suite)
 Every env runs one trial from a fixed grid of cases: terrain columns × play-mode levels × headings (Avoid default `5 × {2,3} × 8 = 80` envs; Stairs `6 × {2,3} × 8 = 96`). Terrain, spawns, goals and sensor noise depend only on `--seed`, so different checkpoints face identical scenarios. Avoid play-mode columns: `0 pillars`, `1 chicane_blocks`, `2 stairs_with_pillars` (descent), `3 inv_stairs_with_pillars` (ascent out of a pit), `4 clean_stairs` (descent). Stairs columns: `0 flat`, `1 stairs_up_moderate` (descent), `2 stairs_down_inv` (pit ascent), `3 stairs_up_steep` (descent), `4 slopes`, `5 rough`. Play mode has 4 rows, so `level 3` = difficulty 1.0. Velocity-command tasks reach the same goals through a heading controller (`vx = v·max(cos e, 0)`, `wz = clip(1.5 e, ±1)`; disable with `--twist-goal-controller False`) and also report `vel_err_mps_mean`; blind actors are detected from `run_config.json`. Videos use a steep tracking camera (`--video-elevation-deg -60 --video-distance-m 3.5`), because the task's default -22° view is blocked by stair blocks inside pits. A trial ends on reaching the goal (`3.6 m`, radius `0.4 m`), a fall, another termination, or the time limit (`--num-steps 400` = 8 s).
@@ -875,6 +887,27 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   - A closed-loop test on the Go2.
   - Calibrate the map fault model against the onboard elevation map.
   - If a faster climber with the same fallback is needed, screen more seeds against the targets: about 1 in 16 passed here.
+
+### 2026-12-20 — Round 7 (running): seeds 9–16 of the deployment recipe
+- Why: the Round 6 pick (`r6_camGFT003drop_D_s7`) meets all three targets but climbs the 17 cm pit slowly (24 / 48 within 8 s). About 1 seed in 16 met the targets, so more seeds are the most direct way to find a faster climber with the same blind fallback.
+- Queue (started 18:40, same server runner, camera jobs alone, about 38 min of training per job): `r7_camGFT003drop_D_s{9..16}`, the Round 6 recipe with head 0.03 (§4 "Train the Recommended Robust Camera Stair Policy") and `--env.seed 9 … 16`. The two recipes came out equal over 8 seeds each, so Round 7 uses only the deployment recipe.
+- The queue now runs the robustness eval on the server (`ROBUST_CONDS` = all six conditions, `<run dir>/robust/`) and skips the curriculum probe (`RUN_PROBE=0`).
+- Screening: the Round 6 targets on eval seeds 0–2 (17 cm pit with 15 s ≥ 16 / 24, 12 cm pit with the camera off ≥ 20 / 24, with the map 8 cm low ≥ 20 / 24). Seeds that pass are ranked by the 17 cm pit within 8 s, then confirmed on held-out eval seeds 3–5.
+- 19:28: the queue main loop was restarted with automatic screening and held-out eval (`HELDOUT_IF_PASS=1`). s9 and s10 were already running and keep the old job code, so they get no `screen.txt` and no automatic held-out eval.
+- Baseline for the 16 earlier seeds of both robust recipes (`screen_seeds.py` on eval seeds 0–2): 3 / 16 reach the 17 cm target, 6 / 16 the camera-off target, 1 / 16 (seed 7) all three.
+- Results (eval seeds 0–2, `screen_seeds.py`):
+  - `r7_camGFT003drop_D_s9` (`2026-12-20_18-41-05`): **passes**. Overall 274 / 288; 17 cm pit 10 / 24 within 8 s, 18 / 24 within 15 s; camera off: 12 cm pit 22 / 24, 17 cm descent 23 / 24; map 8 cm low: 12 cm pit 23 / 24. A stronger blind fallback than seed 7 (21 / 24, 21 / 24) but slower on 17 cm (seed 7: 12 / 24 within 8 s, 24 / 24 within 15 s). Held-out eval (seeds 3–5) started by hand at 19:35, because s9 ran under the old job code (`campaign/heldout_one.sh`).
+    - Held-out seeds 3–5: overall 272 / 288; 17 cm pit 8 / 24 within 8 s, 14 / 24 within 15 s (below the 16 / 24 target); camera off: 12 cm pit 23 / 24, 17 cm descent 18 / 24; map 8 cm low 23 / 24. Pooled over seeds 0–5 it climbs the 17 cm pit within 15 s in 32 / 48 (seed 7: 46 / 48), so it does not replace seed 7. Its blind fallback on the 12 cm pit is the best so far (45 / 48 over seeds 0–5).
+  - `r7_camGFT003drop_D_s10` (`2026-12-20_19-19-26`): fails. Overall 243 / 288 (84 %, the lowest of the robust seeds); 17 cm pit 1 / 24 within 8 s, 7 / 24 within 15 s; camera off: 12 cm pit 20 / 24, 17 cm descent 18 / 24; map 8 cm low 21 / 24.
+  - `r7_camGFT003drop_D_s11` (`2026-12-20_20-00-39`, first job with automatic screening): fails. Overall 268 / 288; 17 cm pit 4 / 24 within 8 s, 10 / 24 within 15 s; camera off: 12 cm pit 17 / 24, 17 cm descent 23 / 24; map 8 cm low 24 / 24.
+  - `r7_camGFT003drop_D_s12` (`2026-12-20_20-40-23`): fails. Overall 264 / 288; 17 cm pit 1 / 24 within 8 s, 9 / 24 within 15 s; camera off: 12 cm pit 9 / 24, 17 cm descent 15 / 24; map 8 cm low 23 / 24.
+- 20:57: the queue's screening verdict was always empty (an editing slip had stripped the quotes from its `awk` call), so the automatic held-out eval could not trigger. Fixed and the main loop restarted again; s11 failed screening anyway, and s12 keeps the old job code.
+
+### 2026-12-20 — Round 8 (queued after Round 7): pit-focused curriculum on the deployment recipe
+- Why: climbing is the bottleneck of the seed screen (3 / 16 seeds reach the 17 cm target, 6 / 16 the camera-off target). The Round 4 probe showed camera actors being demoted on 11 cm pit steps about 40 % of the time, which holds envs below the rows where the camera helps.
+- Config P = the Round 7 recipe with `--runner.train-env.demote-fraction 0.15` (config D: 0.3) and `--runner.train-env.terrain-proportions 0.05,0.15,0.5,0.15,0.075,0.075` (pit share 0.35 → 0.5; steep descent unchanged at 0.15).
+- Jobs: `r8_camGFT003drop_P_s{9..12}`, about 00:20–03:00 on 2026-12-21. Same evaluation, screening and held-out steps as Round 7.
+- Decision rule: if at least 2 of the 4 seeds reach the 17 cm target (the baseline rate is about 3 / 16), train more config P seeds and compare against the Round 7 seeds.
 
 ### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
 The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.
