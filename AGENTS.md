@@ -134,7 +134,7 @@ Stairs-task terrain names are misleading: `stairs_up_moderate` / `stairs_up_stee
 ### Train the Recommended Robust Camera Stair Policy (Rounds 4–7)
 Medium camera actor with config D (the training env overrides below), gated camera fusion, per-episode map faults and camera dropout. About 39 min on the L40S, alone on the GPU (it needs about 30 GB). §6 "Round 4 summary", "Round 5 summary" and "Round 6 summary" explain the choices.
 
-**Deployment checkpoint (since 2026-12-21):** `r7_camGFT003drop_D_s13` (`2026-12-20_21-20-21`), trained with the command below plus `--runner.policy.terrain-pred-weight 0.03 --env.seed 13`. It replaces `r6_camGFT003drop_D_s7` (`2026-12-18_18-27-08`, `--env.seed 7`): over eval seeds 0–5 it climbs the 17 cm pit within 8 s far more often (37 / 48 vs 24 / 48), keeps the camera-off fallback (12 cm pit 48 / 48 vs 42 / 48), and loses much less of the 17 cm climb under a 20 ms motor delay (54 % vs 4 %); s7 still has more 17 cm climbs given the full 15 s (46 / 48 vs 37 / 48). Its TensorRT parity on the Orin is not checked yet (replay bundle `~/orin_bundle_r8` on the workstation). §6 Round 7 / Round 8.
+**Deployment checkpoint (since 2026-12-21):** `r7_camGFT003drop_D_s13` (`2026-12-20_21-20-21`), trained with the command below plus `--runner.policy.terrain-pred-weight 0.03 --env.seed 13`. It replaces `r6_camGFT003drop_D_s7` (`2026-12-18_18-27-08`, `--env.seed 7`): over eval seeds 0–5 it climbs the 17 cm pit within 8 s far more often (37 / 48 vs 24 / 48), keeps the camera-off fallback (12 cm pit 48 / 48 vs 42 / 48), and loses much less of the 17 cm climb under a 20 ms motor delay (54 % vs 4 %); s7 still has more 17 cm climbs given the full 15 s (46 / 48 vs 37 / 48). On the Orin Nano (2026-12-21) its TensorRT FP16 engine stays within 5.8e-3 of ONNX Runtime over a recorded 273-step 17 cm climb, at 0.61 ms GPU compute and 0.84 / 1.33 ms per control step (median / p99). §6 Round 7 / Round 8.
 
 **Train many seeds and pick one.** Training seeds of this recipe differ much more than the recipe variants do. Over 8 seeds per variant, the 17 cm pit ascent with 15 s ranged from 0 to 24 of 24, and the 12 cm pit with the camera off from 5 to 23 of 24. The two abilities are uncorrelated across seeds, and the terrain head (0 or 0.03) makes no difference on average. To get a policy good on both:
 - train about 8 seeds (`--env.seed N`);
@@ -201,11 +201,15 @@ FP32_LABELS="<label>" bash bench_orin.sh <work>      # trtexec build + 15 s benc
 .venv/bin/python scripts/orin/compare_replay.py <run>/policy_quad_deploy.onnx <work>/inputs/<label>.npz <work>/results/replay_<label>_fp16.npz
 ```
 
-Results (batch 1). GPU compute and host latency come from `trtexec`. The loop step is one Python control step in `trt_replay.py`: copy the inputs to the device, run the engine, copy the actions back, and feed `h_out` into `h_in`. The parity column is the largest action difference to ONNX Runtime FP32 over the recorded 17 cm pit climb (299–398 steps, GRU state fed back); the actions span about ±4.
+Results (batch 1). GPU compute and host latency come from `trtexec`. The loop step is one Python control step in `trt_replay.py`: copy the inputs to the device, run the engine, copy the actions back, and feed `h_out` into `h_in`. The parity column is the largest action difference to ONNX Runtime FP32 over a recorded pit climb (231–398 steps, GRU state fed back; for the Avoid actor a climb out of the pit with pillars, for B2 a 22 cm pit); the actions span about ±4.
 
 | Model | Actor params | GPU compute median / p99 (ms) | Host latency median (ms) | Loop step median / p99 (ms) | FP16 engine | Max action diff (mean) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Stairs camera medium, recommended (`2026-12-18_18-27-08`, Round 6), FP16 | 3.55 M | 0.61 / 0.61 | 0.63 | 0.85 / 1.32 | 7.8 MB | 9.4e-3 (9.9e-4) |
+| Stairs camera medium, recommended (`2026-12-20_21-20-21`, Round 7 s13), FP16 | 3.55 M | 0.61 / 0.61 | 0.63 | 0.84 / 1.33 | 7.8 MB | 5.8e-3 (9.0e-4) |
+| Stairs camera medium, dynamics randomization (`2026-12-21_00-09-41`, Round 8 DR s1), FP16 | 3.55 M | 0.61 / 0.61 | 0.63 | 0.84 / 1.05 | 7.8 MB | 6.2e-3 (1.0e-3) |
+| B2 stairs camera medium (`SuperMimic-Quad-Stairs-B2/2026-12-21_00-53-52`, 2016-D camera input), FP16 | 3.55 M | 0.62 / 0.63 | 0.65 | 0.85 / 1.03 | 7.8 MB | 8.4e-3 (9.5e-4) |
+| Avoid camera medium, robust recipe (`SuperMimic-Quad-Avoid-Go2/2026-12-21_01-32-07`), FP16 | 3.55 M | 0.61 / 0.62 | 0.63 | 0.84 / 1.03 | 7.8 MB | 6.1e-3 (9.2e-4) |
+| Stairs camera medium, Round 6 pick (`2026-12-18_18-27-08`), FP16 | 3.55 M | 0.61 / 0.61 | 0.63 | 0.85 / 1.32 | 7.8 MB | 9.4e-3 (9.9e-4) |
 | Stairs camera medium, Round 5 pick (`2026-12-18_11-58-43`), FP16 | 3.55 M | 0.61 / 0.62 | 0.63 | 0.84 / 1.07 | 7.8 MB | 8.8e-3 (9.5e-4) |
 | same, FP32 (TF32 allowed) | | 0.66 / 0.67 | 0.68 | 0.87 / 1.08 | 14.3 MB | 2.6e-3 (4.6e-5) |
 | Stairs camera medium, fallback (`2026-12-17_23-30-42`), FP16 | 3.55 M | 0.61 / 0.62 | 0.63 | 0.84 / 1.04 | 7.8 MB | 6.1e-3 (9.4e-4) |
@@ -926,7 +930,7 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   - camera off, 12 cm pit 48 / 48 vs 42 / 48;
   - with 20 ms motor delay it still climbs the 17 cm pit within 8 s in 54 % (s7 4 %); with the camera off in 29 % (s7 4 %).
   - Weak, like s7, with 20 % lower PD gains (8 %) and with a map 8 cm too low (8 % on 17 cm).
-- Its ONNX uses the TensorRT-safe graph (trained after the q/k/v fix) and has the same architecture as s7, but its TensorRT parity on the Orin is not checked yet (the Orin was offline that night).
+- Its ONNX uses the TensorRT-safe graph (trained after the q/k/v fix) and has the same architecture as s7, but its TensorRT parity on the Orin was not checked that night (the Orin was offline); it was checked on 2026-12-21 (below).
 - 20:57: the queue's screening verdict was always empty (an editing slip had stripped the quotes from its `awk` call), so the automatic held-out eval could not trigger. Fixed and the main loop restarted again; s11 failed screening anyway, and s12 keeps the old job code.
 
 ### 2026-12-20/21 — Round 8 (overnight, mixed plan): B2, dynamics randomization, Avoid, pit curriculum
@@ -999,7 +1003,7 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
 #### Round 8 summary (2026-12-21 08:10)
 - Overnight on the L40S (22:00–08:06): Round 7 s14–s16 and 11 Round 8 jobs (B2 needed two restarts for memory, Avoid seed 2 three). Seeds 7 and 4 and 13 were also evaluated under dynamics mismatch, with gate values.
 - Picks:
-  - **Go2 stairs: `r7_camGFT003drop_D_s13`** (`2026-12-20_21-20-21`), now the §4 deployment checkpoint; TensorRT parity on the Orin pending.
+  - **Go2 stairs: `r7_camGFT003drop_D_s13`** (`2026-12-20_21-20-21`), now the §4 deployment checkpoint; TensorRT parity on the Orin checked on 2026-12-21 (below).
   - **B2 stairs: `b2_camGFT003drop_D_pb1024_s1`** (`SuperMimic-Quad-Stairs-B2/2026-12-21_00-53-52`): eval seeds 0–5 overall 570 / 576, 22 cm pit within 8 s 42 / 48, camera-off 16 cm pit 47 / 48. Train B2 with `--runner.policy.batch-size 1024` (2048 needs more than 44 GB). 1 of 2 seeds passes.
   - **Go2 Avoid: `av_camGFT003drop_s1`** (`SuperMimic-Quad-Avoid-Go2/2026-12-21_01-32-07`): 95 % overall, 17 cm pit with pillars 19 / 24 at L3 (first batch XL 21 %). The robust recipe carries over to Avoid; seed 2 reached 87 %.
 - Findings:
@@ -1007,12 +1011,26 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   2. The 17 cm climb is fragile to the motor model. Dynamics randomization (3 seeds) keeps most of the climb under a 20 ms delay; policies without it lose most of it (s13 is the exception). PD gains 20 % low break the climb for every policy, DR included. No DR seed passed the camera-off fallback on held-out seeds.
   3. The pit-focused curriculum (config P) raised the pit curriculum but not the share of seeds that climb 17 cm (1 / 4).
   4. Seed spread dominates on every task (B2 s1 vs s2, Avoid s1 vs s2, DR s1–s3).
-- Not done: Go2-W (no model on the machines; needs the official model and wheel actions), Orin tests (offline).
+- Not done: Go2-W (no model on the machines; needs the official model and wheel actions), Orin tests (offline that night; run on 2026-12-21, below).
 - Next steps:
-  1. Orin: `~/orin_bundle_r8` on the workstation holds the ONNX and recorded pit-climb inputs of go2_s13, go2_dr_s1, b2_s1 and avoid_s1 (ONNX / PyTorch parity ≤ 1.5e-6). Copy it to the device, run `bash bench_orin.sh ~/orin_bundle_r8` there, then `scripts/orin/compare_replay.py` per model.
+  1. Done on 2026-12-21 (below). Orin: `~/orin_bundle_r8` on the workstation holds the ONNX and recorded pit-climb inputs of go2_s13, go2_dr_s1, b2_s1 and avoid_s1 (ONNX / PyTorch parity ≤ 1.5e-6). Copy it to the device, run `bash bench_orin.sh ~/orin_bundle_r8` there, then `scripts/orin/compare_replay.py` per model.
   2. Dynamics randomization: 6–8 more seeds, screened against the same targets plus `lag4`; consider a lower PD gain range (for example 0.7–1.2).
   3. If a runtime camera weight is wanted: gate the GRU's camera input and supervise the gate with the per-episode fault / dropout flags.
   4. More B2 and Avoid seeds before deploying either.
+
+### 2026-12-21 — Orin Nano: TensorRT check of the Round 7/8 picks
+- The Orin Nano (`dm@10.198.1.242`) was reachable again, and the workstation is back on 10.198.1.x. `bash bench_orin.sh ~/orin_bundle_r8` ran on the device at 09:56–10:03 (JetPack R36.5, TensorRT 10.3, MAXN_SUPER, navcore running).
+- All four FP16 engines built and match ONNX Runtime FP32 over their recorded climbs, with the GRU state fed back. The error does not grow along the replay: the last 50 steps match the first 50.
+
+| Model | Replay steps | Max action diff (mean) | GPU compute median (ms) | Loop step median / p99 (ms) |
+| :--- | :--- | :--- | :--- | :--- |
+| Go2 stairs s13 (deployment) | 273 | 5.8e-3 (9.0e-4) | 0.61 | 0.84 / 1.33 |
+| Go2 stairs DR s1 | 316 | 6.2e-3 (1.0e-3) | 0.61 | 0.84 / 1.05 |
+| B2 stairs s1 | 338 | 8.4e-3 (9.5e-4) | 0.62 | 0.85 / 1.03 |
+| Go2 Avoid s1 | 231 | 6.1e-3 (9.2e-4) | 0.61 | 0.84 / 1.03 |
+
+- B2's larger camera input (2016-D) costs 0.01 ms. Every pick fits the 20 ms budget of the 50 Hz loop with a wide margin. A closed-loop test on the robot is still open.
+- The one-page report (Claude Doc "SuperMimic 四足训练成果与 Jetson 实测报告") was brought up to date with s13, B2, Avoid and these results.
 
 ### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
 The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.
