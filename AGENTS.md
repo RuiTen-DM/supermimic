@@ -23,7 +23,7 @@ supermimic/
 │   ├── heldout_eval.sh                    # Held-out eval of one run on eval seeds 3-5 (suite, 15 s pit, camera off, map 8 cm low)
 │   ├── campaign_status.py                 # Server side of the queue watcher: new queue.log events, screening rows, stalls, STATUS line
 │   ├── watch_campaign.sh                  # Workstation-side watcher: polls the server every 2 min and prints one line per queue event
-│   ├── convert_unitree_r1.py              # Converts the official Unitree R1 MJCF (24 real joints) into the humanoid asset
+│   ├── convert_unitree_r1.py              # Converts the official Unitree R1 MJCF (24 real joints) into the humanoid asset (box collisions, decimated official visual meshes)
 │   ├── r1_server_train.sh                 # Server: train the R1 velocity task, then run its step-response eval with video
 │   ├── convert_unitree_mjcf.py            # Converts Unitree MJCFs (Go2-W, B2-W, A2, AS2) into quad assets with the stack's names, sites and sensors
 │   ├── orin/                              # Jetson tools: bench_orin.sh (TensorRT build + trtexec + replay), trt_replay.py (recurrent replay, numpy + TensorRT only), compare_replay.py (parity vs ONNX Runtime)
@@ -55,6 +55,7 @@ supermimic/
 │   │   ├── eval_quad.py                   # WandB-free evaluator: ONNX parity + ESDF clearance + EGL .mp4 rollout
 │   │   ├── probe_curriculum.py            # Runs a checkpoint in the training env and records P(promote / demote | terrain, level)
 │   │   ├── train_ppo.py                   # mjlab's PPO train script with the SuperMimic tasks registered (humanoid velocity tasks)
+│   │   ├── play_ppo.py                    # mjlab's play script with the SuperMimic tasks registered: viser page with velocity sliders, or a MuJoCo window
 │   │   ├── eval_velocity_step.py          # Step-response eval of a velocity policy: scripted command steps, 90 % response time, tracking error, falls
 │   │   ├── reexport_onnx.py               # Re-exports a run's policy_quad_deploy.onnx from actor.pt (no simulator) and checks parity
 │   │   ├── benchmark_model_sizes.py       # S/M/L/XL ONNX export parity & batch=1 latency benchmarker
@@ -226,6 +227,11 @@ The rest is G1's task: rewards, pose priors, pushes, friction and COM randomizat
 R1 model and gains:
 - The official `unitree_mujoco` R1 has five dummy SDK joints (waist pitch, wrist pitch / yaw) on bodies hanging from `world`. `scripts/convert_unitree_r1.py` removes them, leaving 24 joints: legs 6 + 6, waist roll and yaw, arms 5 + 5.
 - The converter turns mesh collisions into boxes and puts the foot contacts (`{left,right}_foot{1..5}_collision`) and sites at the soles.
+- Visuals are the official meshes in `assets/r1/meshes/*.msh`: 4.4 MB, 244 k faces, down from 22 MB / 447 k as STL. They are decimated to 25 % above 6000 faces; the head is kept whole, because its visor breaks up when decimated.
+  - Visual meshes are in group 2 with no mass; collision boxes are in group 3, hidden in the viewers as for G1.
+  - Before 2026-12-21 evening the visuals were box twins of the collision geoms, and the collision geoms were in group 0.
+  - Masses, inertias, collision geoms and joints are identical to the box-only file (checked), so the policies trained on it are unaffected. Step response with 8 envs: median 0.50 s, swing peak 2.1 cm.
+  - The one difference for new runs: the foot height rays (group 0 only) can no longer hit the robot's own collision boxes.
 - The model's torque limits are identical to G1's (88 / 139 / 50 / 25 Nm), and its mass is 28.9 kg. Both may not match the real R1.
 - Gains use G1's motor armatures at 10 Hz natural frequency, the mjlab G1 convention. They are not R1 data; calibrate them against the robot.
 - Standing: the pelvis is 0.716 m above the soles in the knees-bent spawn pose.
@@ -238,6 +244,16 @@ R1 model and gains:
 .venv/bin/python src/supermimic/scripts/eval_velocity_step.py --task SuperMimic-Velocity-Flat-R1 \
   --checkpoint logs/rsl_rl/r1_velocity/<run>/model_6000.pt --num-envs 32 --out <run>/step_response.json
 ```
+Play a checkpoint in the local simulator (MuJoCo Warp, one env is enough on the RTX 3050 Ti):
+```bash
+.venv/bin/python src/supermimic/scripts/play_ppo.py SuperMimic-Velocity-Flat-R1 --viewer viser --port 18080 --num-envs 1 \
+  --checkpoint-file logs/rsl_rl/r1_velocity/2026-12-21_13-48-51_r1_lowspeed_l40s_s2/model_9999.pt
+```
+- `--viewer viser` serves a browser page on `--port` (default 8080; viser moves to the next free port when it is taken; on the workstation 8080 is taken, so use a high port such as 18080). In its "Twist" folder, tick "Enable" and drive vx / vy / yaw rate with the sliders. Without "Enable", the task samples a new command every 1–3 s.
+- The sliders span ± the upper end of each training range, so vx goes down to −0.6 m/s, although training only went down to −0.4.
+- `--viewer native` opens a MuJoCo window on the desktop, with random commands only.
+- `nav_sim/` cannot run R1: it is built around the quadruped ONNX contract.
+
 Timing: on the L40S, 4096 envs (98 k env steps per iteration) take 0.54 s per iteration alone and 0.94 s each with two runs side by side, so 10000 iterations (≈ 1 B env steps, about G1's budget) take 1.5 h alone or 2.6 h for two seeds together; a run needs about 2.5 GB of GPU memory. On the workstation's RTX 3050 Ti, 2048 envs take 1.0–1.15 s per iteration. `scripts/r1_server_train.sh <run-name> <num-envs> <iters> [args]` (installed on the server as `campaign/r1_server_train.sh`) trains and then runs the step-response eval with video.
 
 ### Deploy and Benchmark on the Jetson Orin Nano
