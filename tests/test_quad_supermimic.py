@@ -452,3 +452,24 @@ def test_train_env_dynamics_randomization_overrides():
   assert "pd_gains" not in cfg2.events and "base_mass" not in cfg2.events
   assert all(a.delay_max_lag == 0 for a in cfg2.scene.entities["robot"].articulation.actuators)
 
+
+@pytest.mark.parametrize("robot", ["go2", "b2", "go2w", "b2w", "a2", "as2"])
+def test_quad_robot_assets_follow_stack_conventions(robot: str) -> None:
+  """Every robot MJCF compiles as a 12-DoF quadruped with the names the quad stack looks up."""
+  import mujoco
+
+  from supermimic.quad.robots import QUAD_SPECS, get_quad_entity_cfg
+
+  spec = QUAD_SPECS[robot]
+  model = get_quad_entity_cfg(robot).spec_fn().compile()
+  free = mujoco.mjtJoint.mjJNT_FREE
+  hinge = [model.joint(i).name for i in range(model.njnt) if model.jnt_type[i] != free]
+  assert len(hinge) == 12 and not any("wheel" in n for n in hinge)
+  assert model.body(spec.base_body_name) is not None
+  for leg, calf in zip(spec.foot_site_names, spec.calf_body_names, strict=True):
+    site = model.site(leg)
+    assert model.site_bodyid[site.id] == model.body(calf).id
+    assert model.geom(f"{leg}_foot_collision") is not None
+  for name in ("head_camera", "imu"):
+    assert model.site(name) is not None
+  assert model.sensor("imu_ang_vel") is not None

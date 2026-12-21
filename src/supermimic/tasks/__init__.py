@@ -36,6 +36,18 @@ QUAD_TASK_SPECS = {
   "SuperMimic-Quad-Flat-B2": ("b2", "flat"),
   "SuperMimic-Quad-Stairs-B2": ("b2", "stairs"),
   "SuperMimic-Quad-Avoid-B2": ("b2", "avoid"),
+  "SuperMimic-Quad-Flat-Go2W": ("go2w", "flat"),
+  "SuperMimic-Quad-Stairs-Go2W": ("go2w", "stairs"),
+  "SuperMimic-Quad-Avoid-Go2W": ("go2w", "avoid"),
+  "SuperMimic-Quad-Flat-B2W": ("b2w", "flat"),
+  "SuperMimic-Quad-Stairs-B2W": ("b2w", "stairs"),
+  "SuperMimic-Quad-Avoid-B2W": ("b2w", "avoid"),
+  "SuperMimic-Quad-Flat-A2": ("a2", "flat"),
+  "SuperMimic-Quad-Stairs-A2": ("a2", "stairs"),
+  "SuperMimic-Quad-Avoid-A2": ("a2", "avoid"),
+  "SuperMimic-Quad-Flat-AS2": ("as2", "flat"),
+  "SuperMimic-Quad-Stairs-AS2": ("as2", "stairs"),
+  "SuperMimic-Quad-Avoid-AS2": ("as2", "avoid"),
 }
 
 for _q_tid, (_robot, _mode) in QUAD_TASK_SPECS.items():
