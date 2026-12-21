@@ -23,6 +23,8 @@ supermimic/
 │   ├── heldout_eval.sh                    # Held-out eval of one run on eval seeds 3-5 (suite, 15 s pit, camera off, map 8 cm low)
 │   ├── campaign_status.py                 # Server side of the queue watcher: new queue.log events, screening rows, stalls, STATUS line
 │   ├── watch_campaign.sh                  # Workstation-side watcher: polls the server every 2 min and prints one line per queue event
+│   ├── convert_unitree_r1.py              # Converts the official Unitree R1 MJCF (24 real joints) into the humanoid asset
+│   ├── r1_server_train.sh                 # Server: train the R1 velocity task, then run its step-response eval with video
 │   ├── convert_unitree_mjcf.py            # Converts Unitree MJCFs (Go2-W, B2-W, A2, AS2) into quad assets with the stack's names, sites and sensors
 │   ├── orin/                              # Jetson tools: bench_orin.sh (TensorRT build + trtexec + replay), trt_replay.py (recurrent replay, numpy + TensorRT only), compare_replay.py (parity vs ONNX Runtime)
 │   └── run_xl_train.sh                    # Full 4000-iteration XL (24.64M) L40S training script
@@ -31,6 +33,7 @@ supermimic/
 │   ├── sim_plugin.py                      # 14m x 10m multi-zone facility (pillars + 6-step stairs + 50Hz ONNX)
 │   └── viewer_plugin.py                   # Interactive 2D click-to-go radar, WASD drive, S/M/L/XL hot-swap & 3-ch HUD
 ├── src/supermimic/
+│   ├── humanoid/                          # Unitree R1 robot config + low-speed velocity task (PPO via mjlab's G1 velocity task); assets/r1/r1.xml
 │   ├── quad/                              # [NEW] Quadruped Perceptive & Avoidance SuperMimic package
 │   │   ├── assets/
 │   │   │   ├── go2/                       # Calibrated Go2 MJCF + decimated .msh meshes + head_camera site
@@ -51,6 +54,8 @@ supermimic/
 │   │   ├── train_quad.py                  # CLI trainer for all 9 quadruped tasks
 │   │   ├── eval_quad.py                   # WandB-free evaluator: ONNX parity + ESDF clearance + EGL .mp4 rollout
 │   │   ├── probe_curriculum.py            # Runs a checkpoint in the training env and records P(promote / demote | terrain, level)
+│   │   ├── train_ppo.py                   # mjlab's PPO train script with the SuperMimic tasks registered (humanoid velocity tasks)
+│   │   ├── eval_velocity_step.py          # Step-response eval of a velocity policy: scripted command steps, 90 % response time, tracking error, falls
 │   │   ├── reexport_onnx.py               # Re-exports a run's policy_quad_deploy.onnx from actor.pt (no simulator) and checks parity
 │   │   ├── benchmark_model_sizes.py       # S/M/L/XL ONNX export parity & batch=1 latency benchmarker
 │   │   ├── plot_local_report.py           # Zero-dependency standalone HTML report + multi-video viewer
@@ -81,6 +86,8 @@ supermimic/
 | `SuperMimic-Quad-{Flat,Stairs,Avoid}-B2W` | B2-W (~82 kg), wheels locked | `flat` / `stairs` / `avoid` | as B2 | `0D` / `[3, 24, 28]` (`2016D`) |
 | `SuperMimic-Quad-{Flat,Stairs,Avoid}-A2` | A2 (~40 kg) | `flat` / `stairs` / `avoid` | as Go2 | `0D` / `[3, 24, 28]` (`2016D`) |
 | `SuperMimic-Quad-{Flat,Stairs,Avoid}-AS2` | AS2 (~21 kg) | `flat` / `stairs` / `avoid` | as Go2 | `0D` / `[3, 20, 24]` (`1440D`) |
+
+Humanoid velocity task (PPO, not the SuperMimic world model): `SuperMimic-Velocity-Flat-R1`, Unitree R1 (28.9 kg, 24 joints), command `[vx_b, vy_b, wz_b]` within vx −0.4 … 0.6 m/s, vy ±0.3 m/s, wz ±0.8 rad/s, flat ground, no camera. §4 "Unitree R1 Humanoid".
 
 ---
 
@@ -205,6 +212,33 @@ Every collision primitive gets a visual twin, so the files need no meshes. Run `
 - **A2 and AS2 have no published low-level gains** (unitree_sdk2 has only sport-mode examples for them). Kp is set to 0.8 × the motor torque limit from the vendor MJCF (A2 120 / 180 Nm, AS2 60 / 90 Nm) and should be calibrated against the real robots. The other spec values (`nominal_base_height` = 0.95 × standing height, step caps, swing clearance, body spheres, head-camera position on the front of the base) are scaled from Go2 / B2.
 - **Policy batch for the 28 × 24 grid.** As for B2, the 28 × 24 camera grid (B2-W, A2) needs `--runner.policy.batch-size 1024` on the L40S.
 - **Other Unitree models.** `unitree_ros` also has A1, Aliengo, B1, Laikago and AS2-W, as URDF only; they are not converted.
+
+### Unitree R1 Humanoid: Low-Speed, Fast-Response Velocity Baseline (PPO; added 2026-12-21)
+The SuperMimic world-model stack in this repo is quadruped-only (12 joints, four feet). Its humanoid part is motion tracking, which needs reference motions and a layer that turns commands into motions. The R1 baseline therefore uses mjlab's G1 flat velocity task with PPO (`rsl_rl`). The robot is swapped for R1 (`src/supermimic/humanoid/r1.py`), and the command profile is changed for a slow gait that follows commands quickly:
+- vx −0.4 … 0.6 m/s, vy ±0.3 m/s, yaw rate ±0.8 rad/s, given directly (no heading controller), 15 % standing envs;
+- commands resampled every 1–3 s (G1: 3–8 s);
+- G1's tracking terms (std 0.5 m/s and 0.71 rad/s, weight 2 each), plus narrow terms that reward closing small errors: `track_*_velocity_fine`, std 0.2 m/s and 0.3 rad/s, weight 1 each;
+- a fall penalty, `termination`, weight −200 (× dt = −4 per fall);
+- G1's `command_vel` curriculum is removed. It rewrites the command ranges from step 0 (vx ±1.0, yaw rate ±0.5) and from iteration 5000 (vx −1.5 … 2.0, yaw rate ±0.7), which would override the ranges above.
+
+The rest is G1's task: rewards, pose priors, pushes, friction and COM randomization, PPO 512-256-128, 24 steps per env per iteration.
+
+R1 model and gains:
+- The official `unitree_mujoco` R1 has five dummy SDK joints (waist pitch, wrist pitch / yaw) on bodies hanging from `world`. `scripts/convert_unitree_r1.py` removes them, leaving 24 joints: legs 6 + 6, waist roll and yaw, arms 5 + 5.
+- The converter turns mesh collisions into boxes and puts the foot contacts (`{left,right}_foot{1..5}_collision`) and sites at the soles.
+- The model's torque limits are identical to G1's (88 / 139 / 50 / 25 Nm), and its mass is 28.9 kg. Both may not match the real R1.
+- Gains use G1's motor armatures at 10 Hz natural frequency, the mjlab G1 convention. They are not R1 data; calibrate them against the robot.
+- Standing: the pelvis is 0.716 m above the soles in the knees-bent spawn pose.
+
+```bash
+# train (logs/rsl_rl/r1_velocity/<timestamp>_<run-name>/, tensorboard)
+.venv/bin/python src/supermimic/scripts/train_ppo.py SuperMimic-Velocity-Flat-R1 --env.scene.num-envs 4096 \
+  --agent.max-iterations 10000 --agent.logger tensorboard --agent.save-interval 500 --agent.seed 1 --agent.run-name r1_lowspeed_l40s_s1
+# step response: scripted steps 0 → 0.5 → 0 → −0.3 m/s, lateral 0.25 m/s, yaw 0.8 rad/s, combined; 90 % response time, error, falls
+.venv/bin/python src/supermimic/scripts/eval_velocity_step.py --task SuperMimic-Velocity-Flat-R1 \
+  --checkpoint logs/rsl_rl/r1_velocity/<run>/model_6000.pt --num-envs 32 --out <run>/step_response.json
+```
+Timing: on the L40S, 4096 envs (98 k env steps per iteration) take 0.54 s per iteration alone and 0.94 s each with two runs side by side, so 10000 iterations (≈ 1 B env steps, about G1's budget) take 1.5 h alone or 2.6 h for two seeds together; a run needs about 2.5 GB of GPU memory. On the workstation's RTX 3050 Ti, 2048 envs take 1.0–1.15 s per iteration. `scripts/r1_server_train.sh <run-name> <num-envs> <iters> [args]` (installed on the server as `campaign/r1_server_train.sh`) trains and then runs the step-response eval with video.
 
 ### Deploy and Benchmark on the Jetson Orin Nano
 Tested on an Orin Nano 8GB developer kit (Super): JetPack 6 (L4T R36.5), TensorRT 10.3, power mode MAXN_SUPER. The navcore/tinynav stack was running on the device during the tests.
@@ -1070,6 +1104,67 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
 - Smoke test on the workstation (RTX 3050 Ti), stair task, robust camera recipe (gate + faults + dropout + head 0.03), 64 envs × 200 iterations: all four train (world model and policy updates run) and export ONNX. ONNX / PyTorch parity is 0.9–1.2e-6. A short eval (pit and flat L3, 16 trials, video) runs end to end; the policies are untrained, so the numbers mean nothing yet.
 - B2-W and A2 (28 × 24 camera grid) ran out of the laptop GPU's 4 GB with a policy batch of 128 and ran with 48. On the L40S they need `--runner.policy.batch-size 1024`, as B2 does.
 - Not done: server training, wheel driving (the wheels are locked), and calibrated PD gains for A2 / AS2.
+
+### 2026-12-21 — Unitree R1 humanoid: low-speed velocity baseline
+- The user asked whether this repo can train a low-speed, fast-response gait for the R1 humanoid. Motion tracking (the upstream SuperMimic humanoid task) needs a layer that turns commands into reference motions. So the baseline uses mjlab's G1 velocity task with PPO and the R1 model (§4 "Unitree R1 Humanoid").
+- The user did not specify the R1 variant, speed range or response time. Defaults were used: the official MJCF's 24 joints with the arms trained too; vx −0.4 … 0.6 m/s; commands change every 1–3 s.
+- The training server (`120.209.70.195:30431`) refused connections from 11:45, so the baseline first trained on the workstation's RTX 3050 Ti: `r1_lowspeed_baseline_s1`, 2048 envs × 6000 iterations (≈ 0.3 B env steps), restarted 11:57 after the fix below, about 2 h. Log `logs/r1_runs/r1_lowspeed_baseline_s1.log`.
+- Smoke checks passed: R1 compiles with 24 joints and the G1 task's names, a 30-iteration PPO run trains, and `eval_velocity_step.py` runs on its checkpoint.
+- First try (11:51, stopped after 160 iterations): the tracking kernels alone were narrowed to std 0.25 m/s and 0.4 rad/s. Mean episode length went 44 → 12 steps (0.24 s): the untrained policy's reward was net negative, so it learned to fall at once.
+  - Random actions take about 52 steps to topple R1, with or without self-collision, so the physics is not the cause.
+  - Fix: G1's wide kernels are back, the narrow ones are added as extra terms, and a fall now costs −4 (above).
+  - Restarted at 11:57; the episode length then grew from 55 to 433 steps within 180 iterations. Log of the first try: `logs/r1_runs/r1_lowspeed_try1_narrow_kernels.log`.
+- Second try, `r1_lowspeed_baseline_s1` (`logs/rsl_rl/r1_velocity/2026-12-21_11-56-02_r1_lowspeed_baseline_s1`): stopped at iteration 5524 of 6000 at 13:41, when the server was back and the user asked to stop local training.
+  - It did not train on the intended commands. G1's `command_vel` curriculum set vx ±1.0 and yaw rate ±0.5 from step 0, and vx −1.5 … 2.0 and yaw rate ±0.7 from iteration 5000 (its log shows `Curriculum/command_vel/lin_vel_x_max: 2.0`). Lateral ±0.3 was unchanged.
+  - Step response of `model_5500.pt` (`step_response_model5500.json`, 32 envs, no falls):
+    - forward 0 → 0.5 m/s: 90 % after 0.92 s, error afterwards 0.05 m/s;
+    - stopping from 0.5 and from −0.3 m/s: 0.34–0.36 s;
+    - backward 0 → −0.3 m/s: never reaches 90 %, error 0.05 m/s;
+    - lateral 0.25 m/s: barely moves (error 0.21 m/s);
+    - yaw 0.8 rad/s: barely turns (error 0.75 rad/s);
+    - 0.3 m/s forward with 0.5 rad/s yaw: error 0.07 m/s and 0.17 rad/s.
+  - The yaw-rate step of 0.8 rad/s was outside its training range (±0.5, later ±0.7).
+  - Fix: `r1.py` removes the `command_vel` curriculum, and the R1 test checks it.
+- Third try, on the L40S (server reachable again at 13:41): `r1_lowspeed_l40s_s{1,2}` (`--agent.seed 1 / 2`; `logs/rsl_rl/r1_velocity/2026-12-21_13-48-36_r1_lowspeed_l40s_s1`, `2026-12-21_13-48-51_r1_lowspeed_l40s_s2`), 4096 envs × 10000 iterations each (≈ 1 B env steps), 13:48–16:34, side by side at 0.94 s per iteration. Mean episode length reached about 930 of 1000 steps by iteration 150 and 1000 at the end, with no falls. Pulled to the workstation: `model_9999.pt`, the exported ONNX (0.85 MB), the step response and its video, the tensorboard events, and the logs in `logs/r1_runs/`.
+- Step response of `model_9999.pt` (32 envs, no pushes, no falls in either seed). Time to 90 % of the step, in s, then the error over the last second of the segment:
+
+| Step | s1 | s2 |
+| :--- | :--- | :--- |
+| vx 0 → 0.5 m/s | 0.62 (0.009 m/s) | 0.48 (0.010) |
+| vx 0.5 → 0 | 0.52 | 0.56 |
+| vx 0 → −0.3 m/s | 1.20 (0.025) | 1.60 (0.035) |
+| vx −0.3 → 0 | 0.40 | 0.40 |
+| vy 0 → 0.25 m/s | 0.66 (0.027) | 0.70 (0.010) |
+| vy 0.25 → 0 | 0.28 | 0.46 |
+| yaw rate 0 → 0.8 rad/s | 1.56 (0.067 rad/s) | 0.72 (0.050) |
+| yaw rate 0.8 → 0 | 0.10 | 0.10 |
+| vx 0.3 + yaw rate 0.5, start | 0.60 / 0.74 | 0.54 / 0.28 |
+| vx 0.3 + yaw rate 0.5, stop | 0.56 / 0.12 | 0.48 / 0.24 |
+| median over the 12 steps | 0.58 | 0.48 |
+
+  - Overshoot is at most 12 %. Velocities are the mean over the envs with a centred 0.2 s average, so the step-to-step sway of the gait does not count.
+  - Every step reaches 90 %; the slow ones are starting backward (1.2–1.6 s) and starting to turn at 0.8 rad/s in s1 (1.56 s).
+  - Gait: the swing foot rises only about 2 cm (median peak above the ground 2.0 cm, 90th percentile 4.5 cm; the task's swing-height target is 10 cm), at about 2 steps per second per foot. The robot shuffles with quick, flat steps. That is enough on a flat floor but leaves little margin for thresholds, cables or uneven floors. The training log agrees (`Metrics/peak_height_mean` 1.8 cm). Likely reasons: at these speeds the clearance cost, which is weighted by foot speed, is small, and the swing-height penalty has weight −0.25.
+  - `eval_velocity_step.py` now reports the gait numbers (`swing_peak_height_m_*`, `landings_per_s_per_env`) and films at 640 × 480 from 3 m.
+- Baseline pick: s2 (`2026-12-21_13-48-51_r1_lowspeed_l40s_s2`), faster on yaw (0.72 vs 1.56 s) and in the median.
+- Next: higher foot lift (a larger swing-height weight, or the air-time reward with its 0.5 m/s command threshold lowered); faster backward and turning starts; motor delay and PD-gain randomization as on the quadrupeds; R1 gains and torque limits from the real robot.
+
+### 2026-12-21 (evening, running) — R1 foot-lift variants and the four new quadrupeds on the L40S
+- The user approved both at 16:50: an R1 foot-lift run, and the stair task of Go2-W, AS2, A2 and B2-W with one seed each.
+- Why the foot lift stays low: the swing-height term (`foot_swing_height`) costs `(peak / 0.10 − 1)²` per landing.
+  - With the baseline weight −0.25 and a 2 cm peak, that is about −0.01 per second, against about +6 per second for velocity tracking.
+  - The clearance term (`foot_clearance`, weight −2) is weighted by foot speed, which is low at these velocities.
+  - The air-time reward is off for G1 (weight 0), and its 0.5 m/s command threshold would disable it for most of these commands anyway.
+- R1 runs, set through mjlab's CLI reward overrides (no code change), seed 2, 4096 envs × 10000 iterations:
+  - `r1_lift_sw5_s2` (`2026-12-21_16-50-33`): `--env.rewards.foot-swing-height.weight -5.0` (20 × the baseline);
+  - `r1_lift_sw5air_s2` (`2026-12-21_16-50-48`): the same plus `--env.rewards.air-time.weight 0.5 --env.rewards.air-time.params.command-threshold 0.1 --env.rewards.air-time.params.threshold-min 0.2`, which rewards swings that last 0.2–0.5 s.
+  - Two variants instead of two seeds of one: the two baseline seeds differed little (median response 0.58 vs 0.48 s), so a second variant is worth more.
+- Quadruped queue lines (`campaign/queue.txt`, the deployment recipe with head 0.03, seed 1): `go2w_…_s1`, `as2_…_s1`, `a2_…_pb1024_s1`, `b2w_…_pb1024_s1`. The loop was restarted at 16:52 with all ten robustness conditions, `RUN_PROBE=0` and `HELDOUT_IF_PASS=1`.
+- GPU memory next to the two R1 runs (about 2.4 GB each):
+  - Go2-W and AS2 (Go2 camera grid, policy batch 2048) ran out of memory at the first policy update with 39 GB free (Warp graph launch). Their pending retries were stopped, and they were requeued as `go2w_…_s1b` and `as2_…_s1b`, needing 43 GB free, so they start once the R1 runs end.
+  - A2 with policy batch 1024 fits: about 35.6 GB, 40.6 GB in total.
+  - Sharing the GPU slows both. R1 takes 2.1–2.2 s per iteration instead of 0.9 s, and A2 14 s per 50 iterations instead of about 9.5 s alone.
+  - Expected order: A2, then B2-W next to R1; then Go2-W and AS2 alone, ending around 22:30.
 
 ### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
 The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.

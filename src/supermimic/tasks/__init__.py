@@ -60,3 +60,27 @@ for _q_tid, (_robot, _mode) in QUAD_TASK_SPECS.items():
     )
   except ValueError:
     pass
+
+
+# Unitree R1 humanoid: low-speed, fast-response velocity tracking with PPO (mjlab's G1 velocity task).
+def _register_r1() -> None:
+  from dataclasses import replace
+
+  from mjlab.tasks.velocity.config.g1.rl_cfg import unitree_g1_ppo_runner_cfg
+  from mjlab.tasks.velocity.rl import VelocityOnPolicyRunner
+
+  from supermimic.humanoid.r1 import r1_velocity_flat_env_cfg
+
+  try:
+    register_mjlab_task(
+      task_id="SuperMimic-Velocity-Flat-R1",
+      env_cfg=r1_velocity_flat_env_cfg(),
+      play_env_cfg=r1_velocity_flat_env_cfg(play=True),
+      rl_cfg=replace(unitree_g1_ppo_runner_cfg(), experiment_name="r1_velocity"),
+      runner_cls=VelocityOnPolicyRunner,
+    )
+  except ValueError:
+    pass
+
+
+_register_r1()

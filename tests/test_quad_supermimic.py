@@ -473,3 +473,30 @@ def test_quad_robot_assets_follow_stack_conventions(robot: str) -> None:
   for name in ("head_camera", "imu"):
     assert model.site(name) is not None
   assert model.sensor("imu_ang_vel") is not None
+
+
+def test_r1_humanoid_asset_and_velocity_task() -> None:
+  """R1 compiles with 24 joints and the names mjlab's G1 velocity task looks up."""
+  import re
+
+  from mjlab.tasks.registry import load_env_cfg
+
+  import supermimic.tasks  # noqa: F401
+  from supermimic.humanoid.r1 import R1_ACTION_SCALE, get_r1_robot_cfg
+
+  model = get_r1_robot_cfg().spec_fn().compile()
+  assert model.njnt - 1 == 24
+  for name in ("pelvis", "torso_link", "left_ankle_roll_link", "right_ankle_roll_link"):
+    assert model.body(name) is not None
+  for side in ("left", "right"):
+    assert model.site(f"{side}_foot") is not None
+    for i in range(1, 6):
+      assert model.geom(f"{side}_foot{i}_collision") is not None
+  assert model.sensor("imu_ang_vel") is not None and model.sensor("root_angmom") is not None
+  joints = [model.joint(i).name for i in range(1, model.njnt)]
+  assert all(any(re.fullmatch(k, j) for k in R1_ACTION_SCALE) for j in joints)
+  cfg = load_env_cfg("SuperMimic-Velocity-Flat-R1")
+  assert cfg.commands["twist"].ranges.lin_vel_x == (-0.4, 0.6)
+  assert cfg.commands["twist"].resampling_time_range == (1.0, 3.0)
+  # No curriculum term may rewrite the command ranges (G1's command_vel did, from step 0).
+  assert "command_vel" not in cfg.curriculum
