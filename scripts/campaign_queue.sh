@@ -2,6 +2,8 @@
 # Job queue for SuperMimic-Quad-Stairs-Go2 training campaigns on one GPU server.
 #
 # Reads ${CAMPAIGN}/queue.txt, one job per line: `name|min_free_gb|train_quad.py args` (lines
+# starting with # are skipped; the args may start with a task id such as SuperMimic-Quad-Stairs-B2 or
+# SuperMimic-Quad-Avoid-Go2, default ${TASK}; lines
 # starting with # are skipped; lines may be appended while the queue runs). Starts a job when
 # fewer than MAX_PARALLEL jobs run and the GPU has at least min_free_gb free. Each job:
 #   1. trains (log: ${CAMPAIGN}/logs/<name>.train.log), retrying up to twice after a CUDA OOM;
@@ -23,7 +25,7 @@ STAGGER_S="${STAGGER_S:-150}"
 ROBUST_CONDS="${ROBUST_CONDS:-}"
 RUN_PROBE="${RUN_PROBE:-1}"
 HELDOUT_IF_PASS="${HELDOUT_IF_PASS:-0}"
-TASK=SuperMimic-Quad-Stairs-Go2
+TASK=SuperMimic-Quad-Stairs-Go2  # default task of a job whose args do not start with a task id
 ARCH=/root/gpufree-share/supermimic_quad/checkpoints
 
 cd /root/gpufree-data/ws/supermimic
@@ -48,24 +50,50 @@ robust_args() {  # map condition -> eval_quad.py args (same conditions as script
     zdn8) echo "--cam-fault -0.08,0,0,0" ;;
     noise8) echo "--cam-fault 0,0,0,0.08" ;;
     xfwd6) echo "--cam-fault 0,0.06,0,0" ;;
+    lag2) echo "--actuator-delay-lag 2" ;;
+    lag4) echo "--actuator-delay-lag 4" ;;
+    kp08) echo "--pd-gain-scale 0.8" ;;
+    kp12) echo "--pd-gain-scale 1.2" ;;
     *) return 1 ;;
   esac
 }
 
-run_job() {  # $1 name, $2.. train args
+run_eval() {  # $1 log file, rest: eval_quad.py args; waits for 1 GB of free GPU memory, retries 3 times after an out-of-memory
+  local elog="$1"; shift
+  local attempt waited
+  for attempt in 1 2 3 4; do
+    # A training job can hold nearly all GPU memory (Avoid ~45 GB); wait up to 20 min for 1 GB.
+    waited=0
+    while [ "$(free_gb)" -lt 1 ] && [ "${waited}" -lt 1200 ]; do sleep 30; waited=$((waited + 30)); done
+    ${PY} src/supermimic/scripts/eval_quad.py "$@" > "${elog}" 2>&1 && return 0
+    grep -qiE "out of memory" "${elog}" || return 1
+    if [ "${attempt}" -lt 4 ]; then
+      log "eval OOM (attempt ${attempt}): ${elog}; retrying in 120 s"
+      sleep 120
+    fi
+  done
+  return 1
+}
+
+run_job() {  # $1 name, $2.. train args (optionally starting with a task id)
   local name="$1"; shift
+  local task="${TASK}"
+  case "${1:-}" in SuperMimic-Quad-*) task="$1"; shift ;; esac
+  # Eval columns: Stairs pit = col 2, steep descent = col 3; Avoid pillars = col 0, pit = col 3.
+  local pit_col=2 robust_cols=2,3 suite_video_env=40
+  case "${task}" in *Avoid*) pit_col=3; robust_cols=0,3; suite_video_env=56 ;; esac
   local tlog="${CAMPAIGN}/logs/${name}.train.log"
   local attempt dir ts
   for attempt in 1 2 3; do
-    CUDA_VISIBLE_DEVICES=0 ${PY} src/supermimic/scripts/train_quad.py "${TASK}" \
+    CUDA_VISIBLE_DEVICES=0 ${PY} src/supermimic/scripts/train_quad.py "${task}" \
       --runner.run-name "${name}" --runner.logger-backend swanlab \
       --runner.log-interval 50 --runner.save-interval 1000 \
       --runner.archive-dir "${ARCH}" "$@" > "${tlog}" 2>&1
     local rc=$?
     # The run dir is printed on the "Starting QuadSuperMimic loop ... -> logs/<task>/<ts>" line; earlier
     # lines can name other run dirs (e.g. "Warm-started ... from logs/<task>/<other ts>/actor.pt").
-    ts="$(grep -E "Starting QuadSuperMimic loop" "${tlog}" | grep -oE "logs/${TASK}/[0-9_-]+" | tail -1 | xargs -r basename || true)"
-    dir="logs/${TASK}/${ts}"
+    ts="$(grep -E "Starting QuadSuperMimic loop" "${tlog}" | grep -oE "logs/${task}/[0-9_-]+" | tail -1 | xargs -r basename || true)"
+    dir="logs/${task}/${ts}"
     if [ "${rc}" = 0 ] && [ -n "${ts}" ] && [ -f "${dir}/actor.pt" ]; then break; fi
     if grep -qiE "out of memory" "${tlog}" && [ "${attempt}" -lt 3 ]; then
       log "${name}: CUDA OOM (attempt ${attempt}), retrying in 300 s"
@@ -83,13 +111,12 @@ run_job() {  # $1 name, $2.. train args
   local seed vargs
   for seed in 0 1 2; do
     if [ "${seed}" = 0 ]; then
-      vargs=(--video-env 40 --video-path "${dir}/video_pit_ascent_L3_h0.mp4")
+      vargs=(--video-env "${suite_video_env}" --video-path "${dir}/video_pit_ascent_L3_h0.mp4")
     else
       vargs=(--record-video False)
     fi
-    ${PY} src/supermimic/scripts/eval_quad.py "${TASK}" --checkpoint-dir "${dir}" --seed "${seed}" \
-      --summary-path "${dir}/eval_suite_seed${seed}.json" "${vargs[@]}" \
-      > "${dir}/eval_suite_seed${seed}.log" 2>&1
+    run_eval "${dir}/eval_suite_seed${seed}.log" "${task}" --checkpoint-dir "${dir}" --seed "${seed}" \
+      --summary-path "${dir}/eval_suite_seed${seed}.json" "${vargs[@]}"
   done
   for seed in 0 1 2; do
     if [ "${seed}" = 0 ]; then
@@ -97,10 +124,9 @@ run_job() {  # $1 name, $2.. train args
     else
       vargs=(--record-video False)
     fi
-    ${PY} src/supermimic/scripts/eval_quad.py "${TASK}" --checkpoint-dir "${dir}" --seed "${seed}" \
-      --terrain-cols 2, --terrain-levels 2,3 --num-steps 750 --verify-onnx False \
-      --summary-path "${dir}/pit15s_seed${seed}.json" "${vargs[@]}" \
-      > "${dir}/pit15s_seed${seed}.log" 2>&1
+    run_eval "${dir}/pit15s_seed${seed}.log" "${task}" --checkpoint-dir "${dir}" --seed "${seed}" \
+      --terrain-cols "${pit_col}," --terrain-levels 2,3 --num-steps 750 --verify-onnx False \
+      --summary-path "${dir}/pit15s_seed${seed}.json" "${vargs[@]}"
   done
   local cond cargs
   for cond in ${ROBUST_CONDS}; do
@@ -108,12 +134,12 @@ run_job() {  # $1 name, $2.. train args
     mkdir -p "${dir}/robust"
     for seed in 0 1 2; do
       # shellcheck disable=SC2086
-      ${PY} src/supermimic/scripts/eval_quad.py "${TASK}" --checkpoint-dir "${dir}" --seed "${seed}" \
-        --terrain-cols 2,3 --terrain-levels 2,3 --record-video False --verify-onnx False ${cargs} \
-        --summary-path "${dir}/robust/${cond}_seed${seed}.json" > "${dir}/robust/${cond}_seed${seed}.log" 2>&1
+      run_eval "${dir}/robust/${cond}_seed${seed}.log" "${task}" --checkpoint-dir "${dir}" --seed "${seed}" \
+        --terrain-cols "${robust_cols}" --terrain-levels 2,3 --record-video False --verify-onnx False ${cargs} \
+        --summary-path "${dir}/robust/${cond}_seed${seed}.json"
     done
   done
-  if [ -d "${dir}/robust" ]; then
+  if [ -d "${dir}/robust" ] && [[ "${task}" == *Stairs* ]]; then
     local verdict
     ${PY} scripts/screen_seeds.py "${dir}" > "${dir}/screen.txt" 2>&1
     verdict="$(tail -1 "${dir}/screen.txt" | awk '{print $NF}')"
@@ -126,21 +152,22 @@ run_job() {  # $1 name, $2.. train args
     fi
   fi
   if [ "${RUN_PROBE}" = 1 ]; then
-    ${PY} src/supermimic/scripts/probe_curriculum.py "${TASK}" --checkpoint-dir "${dir}" \
+    ${PY} src/supermimic/scripts/probe_curriculum.py "${task}" --checkpoint-dir "${dir}" \
       --terrain-cols 2,3 --num-envs 1024 --num-steps 3000 --out "${dir}/probe_curriculum" \
       > "${dir}/probe_curriculum.log" 2>&1
   fi
-  mkdir -p "${ARCH}/${TASK}/$(basename "${dir}")"
+  mkdir -p "${ARCH}/${task}/$(basename "${dir}")"
   cp "${dir}"/eval_suite_seed* "${dir}"/pit15s_seed* "${dir}"/probe_curriculum* "${dir}"/*.mp4 \
-    "${ARCH}/${TASK}/$(basename "${dir}")/" 2>/dev/null || true
+    "${ARCH}/${task}/$(basename "${dir}")/" 2>/dev/null || true
   local sub
   for sub in robust heldout screen.txt; do
-    [ -e "${dir}/${sub}" ] && cp -r "${dir}/${sub}" "${ARCH}/${TASK}/$(basename "${dir}")/"
+    [ -e "${dir}/${sub}" ] && cp -r "${dir}/${sub}" "${ARCH}/${task}/$(basename "${dir}")/"
   done
   touch "${CAMPAIGN}/state/${name}.done"
   log "${name}: done"
 }
 
+echo $$ > "${CAMPAIGN}/loop.pid"  # campaign/restart_loop.sh restarts only this process
 log "queue started (max ${MAX_PARALLEL} jobs; robustness conditions: ${ROBUST_CONDS:-none}; held-out if pass: ${HELDOUT_IF_PASS}; probe: ${RUN_PROBE})"
 while [ ! -f "${CAMPAIGN}/STOP" ]; do
   started_one=0
@@ -151,6 +178,11 @@ while [ ! -f "${CAMPAIGN}/STOP" ]; do
     name="$(echo "${name}" | xargs)"
     [ -e "${CAMPAIGN}/state/${name}.started" ] && continue
     [ "$(jobs -rp | wc -l)" -ge "${MAX_PARALLEL}" ] && break
+    # A job that needs nearly the whole GPU (Avoid, ~45 GB) also waits until no eval is running:
+    # evals start right after the previous training ends, so free memory alone races with them.
+    if [ "${need_gb}" -ge 40 ] && pgrep -f "eval_quad.py|heldout_eval.sh" >/dev/null; then
+      break
+    fi
     fgb="$(free_gb)"
     if [ "${fgb}" -lt "${need_gb}" ]; then
       break  # keep queue order: wait until the head job fits

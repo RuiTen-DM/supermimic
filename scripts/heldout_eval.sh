@@ -11,8 +11,10 @@ set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export MUJOCO_GL=egl WANDB_MODE=disabled PYTHONUNBUFFERED=1 MJLAB_WARP_QUIET=1
 PY=.venv/bin/python
-TASK=SuperMimic-Quad-Stairs-Go2
 d=${1:?usage: heldout_eval.sh <run dir>}
+# The task is the run dir's parent (logs/<task>/<timestamp>), e.g. SuperMimic-Quad-Stairs-B2.
+TASK=$(basename "$(dirname "$(cd "$d" && pwd)")")
+case "$TASK" in SuperMimic-Quad-*) ;; *) TASK=SuperMimic-Quad-Stairs-Go2 ;; esac
 out=$d/heldout
 mkdir -p "$out/robust"
 

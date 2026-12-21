@@ -425,3 +425,30 @@ def test_attention_qkv_split_matches_5d_view_and_has_no_gather(tmp_path: Path) -
     for node in onnx.load(str(path)).graph.node
     if node.op_type == "Gather"
   )
+
+
+def test_train_env_dynamics_randomization_overrides():
+  """Motor delay, PD gain scale and base payload overrides reach the env config."""
+  import mjlab.tasks  # noqa: F401
+  from mjlab.tasks.registry import load_env_cfg
+
+  import supermimic.tasks  # noqa: F401
+  from supermimic.quad.env_cfgs import QuadTrainEnvOverrides, apply_train_env_overrides
+
+  cfg = load_env_cfg("SuperMimic-Quad-Stairs-Go2", play=False)
+  apply_train_env_overrides(
+    cfg,
+    QuadTrainEnvOverrides(
+      actuator_delay_lag=(1, 3), pd_gain_scale=(0.9, 1.1), base_mass_add_kg=(0.0, 1.0)
+    ),
+  )
+  acts = cfg.scene.entities["robot"].articulation.actuators
+  assert all(a.delay_min_lag == 1 and a.delay_max_lag == 3 for a in acts)
+  assert cfg.events["pd_gains"].params["kp_range"] == (0.9, 1.1)
+  assert cfg.events["base_mass"].params["operation"] == "add"
+  # Defaults change nothing.
+  cfg2 = load_env_cfg("SuperMimic-Quad-Stairs-Go2", play=False)
+  apply_train_env_overrides(cfg2, QuadTrainEnvOverrides())
+  assert "pd_gains" not in cfg2.events and "base_mass" not in cfg2.events
+  assert all(a.delay_max_lag == 0 for a in cfg2.scene.entities["robot"].articulation.actuators)
+

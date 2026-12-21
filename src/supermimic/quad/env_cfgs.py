@@ -414,6 +414,15 @@ class QuadTrainEnvOverrides:
   stairs_down_inv, stairs_up_steep, slopes, rough)."""
   max_step_height: float | None = None
   """Training stair step-height cap (default: the robot's ``max_stair_step_height``)."""
+  actuator_delay_lag: tuple[int, int] | None = None
+  """Motor command delay range in physics steps (5 ms each), e.g. ``(0, 4)`` = 0-20 ms (mjlab
+  actuator delay). Each physics step keeps the current lag with ``actuator_delay_hold_prob``
+  and otherwise draws a new one from the range."""
+  actuator_delay_hold_prob: float = 0.9
+  pd_gain_scale: tuple[float, float] | None = None
+  """Scale range of every actuator's Kp and Kd, drawn independently per joint at each reset."""
+  base_mass_add_kg: tuple[float, float] | None = None
+  """Mass added to the base body at each reset, in kg (payload such as the Orin and camera)."""
 
 
 def apply_train_env_overrides(cfg: ManagerBasedRlEnvCfg, ov: QuadTrainEnvOverrides) -> None:
@@ -468,3 +477,47 @@ def apply_train_env_overrides(cfg: ManagerBasedRlEnvCfg, ov: QuadTrainEnvOverrid
       rng = getattr(sub, "step_height_range", None)
       if rng is not None and rng[1] >= 0.15:
         sub.step_height_range = (rng[0], float(ov.max_step_height))
+  _apply_dynamics_randomization(cfg, ov)
+
+
+def _apply_dynamics_randomization(cfg: ManagerBasedRlEnvCfg, ov: QuadTrainEnvOverrides) -> None:
+  """Actuator command delay, PD gain scale and base payload (training or fixed eval values)."""
+  from mjlab.envs.mdp import dr
+
+  if ov.actuator_delay_lag is not None:
+    lo, hi = int(ov.actuator_delay_lag[0]), int(ov.actuator_delay_lag[1])
+    if not 0 <= lo <= hi:
+      raise ValueError(f"actuator_delay_lag must satisfy 0 <= lo <= hi, got {ov.actuator_delay_lag}.")
+    robot = cfg.scene.entities["robot"]
+    art = robot.articulation
+    assert art is not None
+    acts = tuple(
+      replace(
+        a,
+        delay_min_lag=lo,
+        delay_max_lag=hi,
+        delay_hold_prob=float(ov.actuator_delay_hold_prob),
+      )
+      for a in art.actuators
+    )
+    cfg.scene.entities["robot"] = replace(robot, articulation=replace(art, actuators=acts))
+  if ov.pd_gain_scale is not None:
+    lo, hi = float(ov.pd_gain_scale[0]), float(ov.pd_gain_scale[1])
+    cfg.events["pd_gains"] = EventTermCfg(
+      func=dr.pd_gains,
+      mode="reset",
+      params={"kp_range": (lo, hi), "kd_range": (lo, hi), "operation": "scale"},
+    )
+  if ov.base_mass_add_kg is not None:
+    if "base_com" not in cfg.events:
+      raise ValueError("base_mass_add_kg needs the base_com event to find the base body.")
+    base_cfg = cfg.events["base_com"].params["asset_cfg"]
+    cfg.events["base_mass"] = EventTermCfg(
+      func=dr.body_mass,
+      mode="reset",
+      params={
+        "ranges": (float(ov.base_mass_add_kg[0]), float(ov.base_mass_add_kg[1])),
+        "asset_cfg": SceneEntityCfg("robot", body_names=tuple(base_cfg.body_names)),
+        "operation": "add",
+      },
+    )

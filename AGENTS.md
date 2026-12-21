@@ -131,17 +131,17 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python src/supermimic/scripts/train_quad.py Sup
 ```
 Stairs-task terrain names are misleading: `stairs_up_moderate` / `stairs_up_steep` are pyramids with the spawn on top (the robot descends first), `stairs_down_inv` is a pit (the robot ascends first).
 
-### Train the Recommended Robust Camera Stair Policy (Rounds 4–6)
+### Train the Recommended Robust Camera Stair Policy (Rounds 4–7)
 Medium camera actor with config D (the training env overrides below), gated camera fusion, per-episode map faults and camera dropout. About 39 min on the L40S, alone on the GPU (it needs about 30 GB). §6 "Round 4 summary", "Round 5 summary" and "Round 6 summary" explain the choices.
 
-**Deployment checkpoint:** `r6_camGFT003drop_D_s7` (`2026-12-18_18-27-08`), trained with the command below plus `--runner.policy.terrain-pred-weight 0.03 --env.seed 7`.
+**Deployment checkpoint (since 2026-12-21):** `r7_camGFT003drop_D_s13` (`2026-12-20_21-20-21`), trained with the command below plus `--runner.policy.terrain-pred-weight 0.03 --env.seed 13`. It replaces `r6_camGFT003drop_D_s7` (`2026-12-18_18-27-08`, `--env.seed 7`): over eval seeds 0–5 it climbs the 17 cm pit within 8 s far more often (37 / 48 vs 24 / 48), keeps the camera-off fallback (12 cm pit 48 / 48 vs 42 / 48), and loses much less of the 17 cm climb under a 20 ms motor delay (54 % vs 4 %); s7 still has more 17 cm climbs given the full 15 s (46 / 48 vs 37 / 48). Its TensorRT parity on the Orin is not checked yet (replay bundle `~/orin_bundle_r8` on the workstation). §6 Round 7 / Round 8.
 
 **Train many seeds and pick one.** Training seeds of this recipe differ much more than the recipe variants do. Over 8 seeds per variant, the 17 cm pit ascent with 15 s ranged from 0 to 24 of 24, and the 12 cm pit with the camera off from 5 to 23 of 24. The two abilities are uncorrelated across seeds, and the terrain head (0 or 0.03) makes no difference on average. To get a policy good on both:
 - train about 8 seeds (`--env.seed N`);
 - screen them on eval seeds 0–2 against the targets in §6 Round 6;
 - confirm the pick on held-out eval seeds 3–5 (commands below).
 
-Only 1 of 16 seeds met both targets.
+Over Rounds 4–7, 2 of 24 seeds (s7, s13) passed the screen and the held-out check.
 ```bash
 CUDA_VISIBLE_DEVICES=0 .venv/bin/python src/supermimic/scripts/train_quad.py SuperMimic-Quad-Stairs-Go2 \
   --num-envs 2048 --runner.max-iterations 12000 --runner.model-size medium --runner.actor-perception camera \
@@ -156,7 +156,7 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python src/supermimic/scripts/train_quad.py Sup
 - `--runner.cam-dropout-prob P`: share of episodes with a blank map, so the policy also walks without the camera.
 - `--runner.actor-gated-fusion True`: `sigmoid(MLP(GRU output))` gate on the camera embedding.
 - `--runner.policy.terrain-pred-weight W`: on a camera actor, W = 0.1 strengthens the blind fallback but costs 17 cm ascent (Round 4). W = 0.03 and W = 0 come out the same over 8 seeds each (Round 6).
-- None of these change the ONNX inputs. Check a camera checkpoint with `scripts/eval_camera_robustness.sh <run dir>`.
+- None of these change the ONNX inputs. Check a camera checkpoint with `scripts/eval_camera_robustness.sh <run dir>`; `CONDS="nominal camoff zup8 zdn8 noise8 xfwd6 lag2 lag4 kp08 kp12" OUT=robust2` adds motor delay (10 / 20 ms) and Kp, Kd ×0.8 / ×1.2 and prints the mean camera gate.
 - Held-out check of a picked seed, for `s` in 3, 4, 5:
   - suite: `eval_quad.py SuperMimic-Quad-Stairs-Go2 --checkpoint-dir <run> --seed s --verify-onnx False --summary-path <run>/heldout/eval_suite_seed<s>.json`;
   - 15 s pit test: add `--terrain-cols 2, --terrain-levels 2,3 --num-steps 750 --summary-path <run>/heldout/pit15s_seed<s>.json`;
@@ -170,6 +170,11 @@ Applied by `train_quad.py` before the env is built and saved in `run_config.json
 - `top-keep K`: an env promoted past the top row goes to one of the `K` hardest rows. The mjlab default sends it to a random row, so a policy that always promotes sits at a mean level of only 4.67 / 7.
 - `terrain-proportions a,b,...`: spawn share per column, in sub-terrain order (Stairs: flat, stairs_up_moderate, stairs_down_inv, stairs_up_steep, slopes, rough). Envs never change column during a run.
 - `max-step-height H`: raises the step-height cap of the pit and steep-stair columns for training only.
+- Dynamics randomization (all tasks; added 2026-12-20, Round 8):
+  - `actuator-delay-lag LO,HI`: motor command delay in physics steps (5 ms each), e.g. `0,4` = 0–20 ms, through mjlab's actuator delay. Each physics step keeps the current lag with `actuator-delay-hold-prob` (default 0.9), otherwise draws a new one.
+  - `pd-gain-scale LO,HI`: every actuator's Kp and Kd are scaled by independent draws from this range at each reset (`dr.pd_gains`).
+  - `base-mass-add-kg LO,HI`: mass added to the base body at each reset (`dr.body_mass`, payload such as the Orin and a camera).
+  - Before this, training randomized only foot friction, base COM, pushes and sensor noise.
 
 Training-curriculum stairs: row `k` of 8 has difficulty `k / 7`. Pit steps are `0.03 + k/7 × 0.14 m` (L0 3 cm … L4 11 cm, L5 13 cm, L6 15 cm, L7 17 cm); steep-stair steps start at 6 cm, `0.06 + k/7 × 0.11 m` (L7 17 cm). Eval play mode has 4 rows (difficulty `k / 3`), so pit L2 ≈ 12 cm, steep L2 ≈ 13 cm, and L3 = 17 cm for both. With `max-step-height 0.20` the top training row is 20 cm for both columns (pit `0.03 + k/7 × 0.17`, 17 cm at about L6).
 
@@ -229,6 +234,8 @@ Each line of `/root/gpufree-data/campaign/queue.txt` is `name|min_free_gb|train_
 - With robustness results, every job is screened (`scripts/screen_seeds.py`, `<run dir>/screen.txt`, a `<job>: screen PASS|-` line in `queue.log`). `HELDOUT_IF_PASS=1` then runs `scripts/heldout_eval.sh` on a run that passes (eval seeds 3–5 into `<run dir>/heldout/`, logged as `<job>: held-out screen …`).
 - Start it on the server from the `ws/supermimic` dir: `(ROBUST_CONDS="nominal camoff zup8 zdn8 noise8 xfwd6" RUN_PROBE=0 HELDOUT_IF_PASS=1 nohup bash /root/gpufree-data/campaign/campaign_queue.sh >> /root/gpufree-data/campaign/runner.out 2>&1 < /dev/null &)`.
 - To restart the main loop without stopping running jobs, kill only the loop process (the `campaign_queue.sh` whose parent is PID 1 and that has no `train_quad.py` child). Running jobs keep their old job code; the new loop waits for GPU memory before it starts the next one.
+- A job's args may start with a task id (`SuperMimic-Quad-Stairs-B2`, `SuperMimic-Quad-Avoid-Go2`); the default is `SuperMimic-Quad-Stairs-Go2`. Avoid jobs evaluate the pit test on column 3 and robustness on columns 0 (pillars) and 3 (pit), and are not screened.
+- `campaign_queue.sh` writes its PID to `campaign/loop.pid`; `scripts/campaign_restart_loop.sh` (installed as `campaign/restart_loop.sh`) restarts only that loop. Killing the loop re-parents its job subshells to PID 1, so never pick the loop by "parent is PID 1" after killing anything.
 - Screen any run dirs by hand: `python3 scripts/screen_seeds.py <run dirs>` (eval seeds 0–2) or `--heldout` (seeds 3–5); `--json` writes the rows.
 - Watch the queue from the workstation: `bash scripts/watch_campaign.sh` prints one line per event (job start, trained, done with its screening row, held-out result, failure, OOM, a training log idle for 20 min, queue empty) and one `STATUS` line with training progress when it starts. `WATCH_MAX_S=1560` makes it exit within about 28 min (one poll interval later), so it ends before a 30 min monitor timeout. It keeps its place in `queue.log` in `~/.cache/supermimic_watch/`.
 
@@ -244,6 +251,7 @@ MUJOCO_GL=egl uv run --no-sync src/supermimic/scripts/eval_quad.py \
 # Subsets use Python tuple syntax: --terrain-cols 0,2 --terrain-levels 3,
 # Legacy single case: --terrain-col 2 --terrain-level 3 (8 headings on that tile)
 ```
+Dynamics mismatch at eval time: `--actuator-delay-lag N` (fixed delay, N × 5 ms), `--pd-gain-scale S`, `--base-mass-add-kg M`. For gated camera actors every per-trial record has `gate_mean`, the mean of the camera gate over the trial (1 = the whole camera embedding reaches the decoder, 0 = none), and the summary has its average.
 The summary JSON holds `overall`, `by_terrain`, and `by_terrain_level` blocks (success / clean-success / fall / collision rates, time to goal, speed ratio, path efficiency, clearance quantiles), and `<summary>_per_env.jsonl` holds one record per trial. Env index of a case = `col_idx * (n_levels * n_headings) + level_idx * n_headings + heading_idx`.
 
 ### Pull All Checkpoints, ONNX Models, Rollout MP4s & Offline HTML Reports to Local Workstation
@@ -901,13 +909,110 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   - `r7_camGFT003drop_D_s10` (`2026-12-20_19-19-26`): fails. Overall 243 / 288 (84 %, the lowest of the robust seeds); 17 cm pit 1 / 24 within 8 s, 7 / 24 within 15 s; camera off: 12 cm pit 20 / 24, 17 cm descent 18 / 24; map 8 cm low 21 / 24.
   - `r7_camGFT003drop_D_s11` (`2026-12-20_20-00-39`, first job with automatic screening): fails. Overall 268 / 288; 17 cm pit 4 / 24 within 8 s, 10 / 24 within 15 s; camera off: 12 cm pit 17 / 24, 17 cm descent 23 / 24; map 8 cm low 24 / 24.
   - `r7_camGFT003drop_D_s12` (`2026-12-20_20-40-23`): fails. Overall 264 / 288; 17 cm pit 1 / 24 within 8 s, 9 / 24 within 15 s; camera off: 12 cm pit 9 / 24, 17 cm descent 15 / 24; map 8 cm low 23 / 24.
+- `r7_camGFT003drop_D_s13` (`2026-12-20_21-20-21`): **passes screening and the held-out check** (first job screened by the fixed queue code; finished by `campaign/finish_s13.sh` after the 22:17 restart incident).
+  - Eval seeds 0–2: overall 282 / 288; 17 cm pit 18 / 24 within 8 s and 18 / 24 within 15 s; camera off: 12 cm pit 24 / 24, 17 cm descent 21 / 24; map 8 cm low 21 / 24.
+  - Held-out seeds 3–5: overall 281 / 288; 17 cm pit 19 / 24 within 8 s and within 15 s; camera off: 12 cm pit 24 / 24, 17 cm descent 23 / 24; map 8 cm low 22 / 24.
+  - Against seed 7 over seeds 0–5: overall 563 / 576 vs 552 / 576; 17 cm pit within 8 s 37 / 48 vs 24 / 48, but within 15 s 37 / 48 vs 46 / 48 (s13 either climbs quickly or not at all); camera off, 12 cm pit 48 / 48 vs 42 / 48.
+  - It climbs faster and falls back better, but fails more 17 cm climbs given 15 s. Evaluated under all ten map and dynamics conditions (`robust2/`) before choosing between s7 and s13.
+- `r7_camGFT003drop_D_s14` (`2026-12-20_22-00-02`): fails. Overall 261 / 288; 17 cm pit 6 / 24 within 8 s, 7 / 24 within 15 s; camera off: 12 cm pit 22 / 24, 17 cm descent 12 / 24 (6 falls); map 8 cm low 12 / 24. Its suite seeds 1–2 first hit a Warp OOM next to the extra baseline evals and were re-run (`campaign/fill_s14.sh`); the queue now retries an eval after an OOM (`run_eval`).
+- `r7_camGFT003drop_D_s15` (`2026-12-20_22-43-42`): fails on 17 cm. Overall 264 / 288; 17 cm pit 1 / 24 within 8 s, 7 / 24 within 15 s; camera off: 12 cm pit 24 / 24, 17 cm descent 21 / 24; map 8 cm low 24 / 24.
+- `r7_camGFT003drop_D_s16` (`2026-12-20_23-24-58`): passes on eval seeds 0–2 (overall 272 / 288; 17 cm pit 8 / 24 within 8 s, 19 / 24 within 15 s; camera off 23 / 24; map 8 cm low 21 / 24; camera off 17 cm descent 20 / 24), but misses on held-out seeds 3–5 by one trial: map 8 cm low 19 / 24 (target 20); 17 cm pit 7 / 24 within 8 s, 20 / 24 within 15 s; camera off 22 / 24; overall 268 / 288.
+
+#### Round 7 summary (2026-12-21 00:30)
+- 8 more seeds of the deployment recipe (s9–s16). 3 / 8 pass the screen on eval seeds 0–2 (s9, s13, s16); only s13 also passes on held-out seeds 3–5. Over all 24 seeds of the two robust recipes (Rounds 4–7), 2 pass screen and held-out check (s7 and s13).
+- `r7_camGFT003drop_D_s13` (`2026-12-20_21-20-21`) is the strongest policy so far for deployment conditions. Over eval seeds 0–5 against s7:
+  - overall 563 / 576 vs 552 / 576;
+  - 17 cm pit within 8 s 37 / 48 vs 24 / 48 (within 15 s 37 / 48 vs 46 / 48: it climbs fast or not at all);
+  - camera off, 12 cm pit 48 / 48 vs 42 / 48;
+  - with 20 ms motor delay it still climbs the 17 cm pit within 8 s in 54 % (s7 4 %); with the camera off in 29 % (s7 4 %).
+  - Weak, like s7, with 20 % lower PD gains (8 %) and with a map 8 cm too low (8 % on 17 cm).
+- Its ONNX uses the TensorRT-safe graph (trained after the q/k/v fix) and has the same architecture as s7, but its TensorRT parity on the Orin is not checked yet (the Orin was offline that night).
 - 20:57: the queue's screening verdict was always empty (an editing slip had stripped the quotes from its `awk` call), so the automatic held-out eval could not trigger. Fixed and the main loop restarted again; s11 failed screening anyway, and s12 keeps the old job code.
 
-### 2026-12-20 — Round 8 (queued after Round 7): pit-focused curriculum on the deployment recipe
-- Why: climbing is the bottleneck of the seed screen (3 / 16 seeds reach the 17 cm target, 6 / 16 the camera-off target). The Round 4 probe showed camera actors being demoted on 11 cm pit steps about 40 % of the time, which holds envs below the rows where the camera helps.
-- Config P = the Round 7 recipe with `--runner.train-env.demote-fraction 0.15` (config D: 0.3) and `--runner.train-env.terrain-proportions 0.05,0.15,0.5,0.15,0.075,0.075` (pit share 0.35 → 0.5; steep descent unchanged at 0.15).
-- Jobs: `r8_camGFT003drop_P_s{9..12}`, about 00:20–03:00 on 2026-12-21. Same evaluation, screening and held-out steps as Round 7.
-- Decision rule: if at least 2 of the 4 seeds reach the 17 cm target (the baseline rate is about 3 / 16), train more config P seeds and compare against the Round 7 seeds.
+### 2026-12-20/21 — Round 8 (overnight, mixed plan): B2, dynamics randomization, Avoid, pit curriculum
+- The user gave the server for 10–11 h (from 22:00) and asked for other terrain tasks, other perception weightings (Miki et al. 2022), and other robots (Go2-W, B2).
+- Feasibility (22:00–22:20, smoke runs with 64 envs on the workstation RTX 3050 Ti):
+  - B2 stairs with the robust camera recipe trains and exports: 3.55 M actor, `cam_scan` 2016-D (`[3, 24, 28]`), steps up to 22 cm.
+  - Avoid-Go2 with gate + faults + dropout + head 0.03 trains.
+  - The new dynamics randomization overrides (§4) train and are stored in `run_config.json`.
+  - Go2-W is not possible yet: no Go2-W model exists on the workstation or server (only `unitree_sdk2` examples), and it needs wheel actions and rewards.
+  - The Orin Nano (`dm@10.198.1.242`) was unreachable from the workstation (timeout) and the laptop, so no Jetson test ran that night.
+- Perception weighting: in Miki et al. 2022 and in this repo (`--runner.actor-gated-fusion True`) the weight of the camera is a learned gate, `sigmoid(MLP(GRU output))` on the camera embedding. It is not a runtime knob. What can be set is the training mix (`cam-fault-probs`, `cam-dropout-prob`, `policy.terrain-pred-weight`); at runtime a blank map (camera off) is the only "weight 0" the policy was trained for. To see whether the gate does what the paper intends, eval now records the gate value; seed 7 and seed 4 were evaluated under all map and dynamics conditions into `<run dir>/robust2/` (`robust2.txt`).
+- Queue (after Round 7 s14–s16; interleaved so every topic gets a result early; each job about 38–50 min):
+  1. `b2_camGFT003drop_D_s1` — B2 stairs, config D + gate + faults + dropout + head 0.03.
+  2. `r8_camGFT003drop_DR_s1` — deployment recipe + `actuator-delay-lag 0,4` (0–20 ms) + `pd-gain-scale 0.8,1.2` + `base-mass-add-kg -0.5,1.5`.
+  3. `av_camGFT003drop_s1` — Avoid-Go2, 12000 iters, gate + faults + dropout + head 0.03.
+  4. `r8_camGFT003drop_P_s9` — config P (demote-fraction 0.15, pit share 0.5).
+  5. `b2_…_s2`, 6. `r8_…_DR_s2`, 7. `av_…_s2`, 8. `r8_…_P_s10`, 9. `r8_…_DR_s3`, 10. `r8_…_P_s11`, 11. `r8_…_P_s12`.
+- 00:08: B2 at 2048 envs ran out of GPU memory at the first iteration (PyTorch held 41.7 GB of 44 GB; its 24 × 28 camera grid makes the spatial encoder's BPTT about 40 % larger than Go2's). The job was stopped before its retry, and both B2 jobs were requeued as `b2_camGFT003drop_D_n1024_s{1,2}` with 1024 envs × 20000 iters (20.5 M env steps, Go2 runs 24.5 M). `r8_camGFT003drop_DR_s1` started first in its slot.
+- 00:51: B2 at 1024 envs ran out of memory the same way (41.8 GB at iteration 0): the memory is set by the policy BPTT batch (`policy.batch_size`, 2048 for medium; the large / xl presets already cap it at 512 / 384), not by `num_envs`. Requeued as `b2_camGFT003drop_D_pb1024_s{1,2}`: 2048 envs × 12000 iters with `--runner.policy.batch-size 1024`; it trains at about 37 GB.
+- Results:
+  - `r8_camGFT003drop_DR_s1` (`2026-12-21_00-09-41`, dynamics randomization): screen fails only on the camera-off fallback. Eval seeds 0–2: overall 282 / 288; 17 cm pit 18 / 24 within 8 s, **24 / 24 within 15 s**; camera off: 12 cm pit 15 / 24, 17 cm descent 24 / 24; map 8 cm low 22 / 24.
+    - Robustness (pit 12 / 17 cm, 8 s; steep 13 / 17 cm): nominal 100 / 67 (4), 100 / 100; delay 10 ms 100 / 67, 100 / 100; delay 20 ms 96 (4) / 46 (4), 100 / 100; Kp, Kd ×0.8 100 / 17; ×1.2 100 / 79; camera off 62 / 0, 100 / 100; map 8 cm low 92 / 12; gate 0.51.
+    - Against seed 7 (same protocol): 17 cm pit under 20 ms delay 46 % vs 4 %, 17 cm descent under 20 ms delay 100 % vs 75 % with 21 % falls, 17 cm pit with Kp ×0.8 17 % vs 0 %. One seed; s2 and s3 follow.
+- 01:3x: Avoid-Go2 training holds about 45 GB of the 46 GB, so evals running next to it ran out of memory (B2's robustness evals). The B2 eval job was paused (`kill -STOP`, `campaign/pause_b2_eval.sh`) until Avoid finished training, and `run_eval` now waits up to 20 min for 1 GB of free GPU memory before each attempt and tries 4 times. Go2 stair training leaves 1–2 GB, enough for evals.
+  - `r8_camGFT003drop_P_s10` (`2026-12-21_04-16-37`, pit curriculum): fails. Overall 264 / 288; 17 cm pit 1 / 24 within 8 s, 7 / 24 within 15 s; camera off 12 cm pit 16 / 24, 17 cm descent 18 / 24; map 8 cm low 23 / 24. Pit curriculum at the end: level 5.02, 23 % on the top two rows — as high as P s9, yet it barely climbs 17 cm, so a higher pit curriculum does not by itself make a seed climb.
+  - `r8_camGFT003drop_P_s11` (`2026-12-21_05-40-29`, pit curriculum): fails. Overall 261 / 288; 17 cm pit 0 / 24 within 8 s, 3 / 24 within 15 s; camera off 12 cm pit 18 / 24, 17 cm descent 24 / 24; map 8 cm low 23 / 24. Pit curriculum at the end: level 5.09, 27 % on the top two rows.
+  - `r8_camGFT003drop_P_s12` (`2026-12-21_06-20-14`, pit curriculum): fails. Overall 264 / 288; 17 cm pit 0 / 24 within 8 s, 8 / 24 within 15 s; camera off 12 cm pit 23 / 24, 17 cm descent 13 / 24; map 8 cm low 24 / 24.
+  - Pit curriculum (config P) over 4 seeds: the pit level rises as intended (5.0–5.2 at the end, 23–31 % on the top two rows; config D about 4.7 and 15 %), but only 1 / 4 seeds reaches the 17 cm target (s9), the same rate as config D (6 / 24 over Rounds 4–7). The decision rule (≥ 2 / 4) is not met, so config P is not continued. Its one climber (s9) is the best nominal 17 cm climber but falls on steep descents.
+  - `r8_camGFT003drop_DR_s2` (`2026-12-21_03-32-20`): passes on eval seeds 0–2, fails on held-out seeds 3–5 (camera off 12 cm pit 15 / 24). Seeds 0–5: overall 531 / 576; 17 cm pit 9 / 48 within 8 s, 35 / 48 within 15 s; camera off 37 / 48; map 8 cm low 45 / 48. A slow climber: 17 cm pit within 8 s 12 % nominal and 12 % with 20 ms delay (no further loss), 25 % with 10 ms, 4 % with Kp ×0.8, 46 % with Kp ×1.2; steep descents 83–96 % in every condition with at most 8 % falls.
+  - `r8_camGFT003drop_DR_s3` (`2026-12-21_04-59-19`): fails. Overall 260 / 288; 17 cm pit 9 / 24 within 8 s, 19 / 24 within 15 s; camera off 12 cm pit 10 / 24, 17 cm descent 9 / 24; map 8 cm low 23 / 24. Robustness: 17 cm pit within 8 s 42 % nominal, 54 % with 10 ms delay, 38 % with 20 ms, 8 % with Kp ×0.8, 79 % with Kp ×1.2; steep 17 cm descent 67 % nominal (46 % with 20 ms, 17 % falls).
+  - Dynamics randomization over 3 seeds: the 17 cm climb loses little to a 20 ms motor delay (67 → 46, 12 → 12, 42 → 38 %), whereas every policy trained without it loses most of it (s7 33 → 4, s4 79 → 29, P s9 92 → 12 %; s13 62 → 54 is the exception). PD gains 20 % low still break the 17 cm climb for every policy (4–25 %), DR included, although ×0.8 is inside the training range. None of the three DR seeds passes the camera-off fallback on held-out seeds, so no DR policy replaces s13 yet; the recipe is worth more seeds.
+  - `b2_camGFT003drop_D_pb1024_s1` (`SuperMimic-Quad-Stairs-B2/2026-12-21_00-53-52`, 38 min): passes the screen on eval seeds 0–2. B2's steps are taller: eval L2 ≈ 16 cm, L3 = 22 cm (`0.03 + k/3 × 0.19`). Overall 285 / 288; 22 cm pit 21 / 24 within 8 s, 22 / 24 within 15 s; camera off: 16 cm pit 23 / 24, 22 cm descent 24 / 24; map 8 cm low 23 / 24. The B2 actor has 3.55 M parameters and a 2016-D camera input.
+    - Its automatic held-out eval failed: `heldout_eval.sh` (and `eval_camera_robustness.sh`) had the Go2 task hard-coded, so the B2 weights did not load. Both now take the task from the run dir (`logs/<task>/<ts>`); `campaign/redo_b2_heldout.sh` re-runs the held-out eval when the job ends.
+    - Held-out seeds 3–5 (redone): overall 285 / 288; 22 cm pit 21 / 24 within 8 s (19 / 24 in the separate 15 s test); camera off 16 cm pit 24 / 24, 22 cm descent 24 / 24; map 8 cm low 23 / 24 → **passes**. Over eval seeds 0–5: overall 570 / 576, 22 cm pit within 8 s 42 / 48, camera-off 16 cm pit 47 / 48. B2 handles its 22 cm steps better than Go2 its 17 cm steps (22 cm is 47 % of B2's 0.47 m stance height; 17 cm is 55 % of Go2's 0.31 m).
+  - `b2_camGFT003drop_D_pb1024_s2` (`SuperMimic-Quad-Stairs-B2/2026-12-21_02-55-39`): fails. Overall 262 / 288; 22 cm pit 9 / 24 within 8 s, 8 / 24 within 15 s; camera off: 16 cm pit 17 / 24, 22 cm descent 12 / 24; map 8 cm low 23 / 24. Seed-to-seed spread on B2 is as large as on Go2.
+  - `av_camGFT003drop_s1` (`SuperMimic-Quad-Avoid-Go2/2026-12-21_01-32-07`, Avoid with gate + faults + dropout + head 0.03, 12000 iters, 40 min): overall 227 / 240 (95 %; first batch: S 62, M 79, L 84, XL 90 %).
+    - Per terrain (L2 / L3, n = 24 each): pillars 24 / 24; chicane 23 / 22 (1 collision); stairs with pillars (descent) 24 / 24; clean stairs (descent) 24 / 21 (3 falls); **pit ascent with pillars 22 / 19** (first batch at L3: M 0 %, L 4 %, XL 21 %); 15 s pit test 24 / 19.
+    - Robustness (pit L2 / L3; pillars L2 / L3; falls f, collisions c): camera off 19 / 5, 24 (10 c) / 23 (15 c) — without the map it walks into pillars in 42–62 % of trials; map 8 cm low 24 / 13; map 8 cm high 23 / 16; noisy 24 / 18; delay 20 ms 21 (2 f) / 7 (3 f); Kp, Kd ×0.8 23 / 6.
+  - `r8_camGFT003drop_P_s9` (`2026-12-21_02-13-29`, pit-focused curriculum): **passes screen and held-out**. Eval seeds 0–5: overall 544 / 576; 17 cm pit 34 / 48 within 8 s, 45 / 48 within 15 s; camera off 12 cm pit 46 / 48; map 8 cm low 48 / 48; camera-off 17 cm descent only 33 / 48. Pit curriculum at the end: level 5.07, 24 % on the top two rows (s13 with config D: 4.67, 15 %).
+    - Robustness (pit 12 / 17 cm; steep 13 / 17 cm; falls in brackets): nominal 100 / 92, 88 (8) / 96 (4); camera off 100 / 25, 100 / 67 (21); map 8 cm high 96 / 4 (8), 83 (12) / 58 (17); map 8 cm low 100 / 88 (4), 100 / 96; delay 10 ms 96 / 54, 96 (4) / 83 (17); **delay 20 ms 75 (12) / 12 (8), 58 (29) / 54 (46)**; Kp, Kd ×0.8 96 / 4, 96 / 88 (8); ×1.2 100 / 54 (8), 96 / 83 (8).
+    - The best nominal 17 cm climber so far (92 % within 8 s on this protocol), but it falls on steep descents (4–8 % nominal, up to 46 % with 20 ms delay) and loses the pit with a map 8 cm too high. More pit experience at the cost of the other columns' robustness; one seed.
+- 04:14: `av_camGFT003drop_s2` ran out of memory at start because the previous job's evals held 1–2 GB (Avoid needs about 45 GB), and during its 300 s retry wait the loop started `r8_camGFT003drop_P_s10` on the freed GPU. It was stopped and requeued as `av_camGFT003drop_s2b` needing 43 GB free, so it starts only on an idle GPU (after P s10's evals). Avoid jobs need this setting.
+- 04:56: `av_camGFT003drop_s2b` started in the moment between P s10's training and its evals, and ran out of memory again when an eval that was already running held 1 GB (pausing the eval job does not stop a running eval). The loop then started `r8_camGFT003drop_DR_s3`. Avoid s2 was requeued as `av_camGFT003drop_s2c` at the end of the queue, and the loop now starts a job needing ≥ 40 GB only when no `eval_quad.py` / `heldout_eval.sh` process runs (it waits for the previous job's evals to finish).
+- Every job is now also evaluated under motor delay 10 / 20 ms and Kp, Kd ×0.8 / ×1.2 (`ROBUST_CONDS` adds `lag2 lag4 kp08 kp12`).
+- Decision rules:
+  - Dynamics randomization: compare against seed 7 under `lag2`/`lag4`/`kp08`/`kp12`; keep it if it holds the nominal results and degrades less.
+  - Config P: at least 2 of 4 seeds reach the 17 cm target (baseline about 3 / 16) → train more P seeds.
+  - B2 and Avoid: first results on the robust recipe, no target yet.
+- Baselines under dynamics mismatch, with gate values (`robust2/`, eval seeds 0–2, pit + steep, success % with falls in brackets; `lag2` / `lag4` = 10 / 20 ms motor command delay, `kp08` / `kp12` = Kp and Kd ×0.8 / ×1.2):
+
+| Condition | s7 pit 12 / 17 cm | s7 steep 13 / 17 cm | s4 pit 12 / 17 cm | s4 steep 13 / 17 cm |
+| :--- | :--- | :--- | :--- | :--- |
+| nominal | 100 / 33 | 100 / 100 | 100 / 79 | 100 / 100 |
+| camera off | 83 / 4 | 96 (4) / 88 (12) | 17 / 0 | 100 / 96 |
+| map 8 cm low | 100 / 12 | 100 / 100 | 100 / 29 | 100 / 100 |
+| delay 10 ms | 96 / 38 (4) | 100 / 92 (8) | 100 / 92 | 100 / 100 |
+| delay 20 ms | 92 (4) / 4 (8) | 96 (4) / 75 (21) | 100 / 29 (4) | 96 / 92 |
+| Kp, Kd ×0.8 | 100 / 0 | 100 / 100 | 100 / 25 | 100 / 100 |
+| Kp, Kd ×1.2 | 100 / 58 | 100 / 100 | 100 / 92 | 100 / 100 |
+
+  - Seed 13 (`r7_camGFT003drop_D_s13`) under the same protocol (pit 12 / 17 cm; steep 13 / 17 cm): nominal 100 / 62 (4), 100 / 96; camera off 100 / 29, 92 (8) / 83 (8); map 8 cm high 100 / 33 (8), 92 / 79; map 8 cm low 83 / 8, 100 / 100; noisy 100 / 54; shifted 96 / 54; delay 10 ms 96 / 67, 100 / 96; delay 20 ms 100 / 54 (8), 100 / 88 (4); Kp, Kd ×0.8 100 / 8; ×1.2 100 / 42. Gate 0.505 everywhere.
+    - Against seed 7 it climbs the 17 cm pit within 8 s far more often under 20 ms delay (54 % vs 4 %) and with the camera off (29 % vs 4 %), but it is as weak with 20 % lower PD gains (8 %) and with a map 8 cm too low (8 %).
+  - The 17 cm climb is fragile to the motor model: with 20 % weaker PD gains seed 7 climbs 0 / 24 and seed 4 6 / 24; with 20 ms delay 1 / 24 and 7 / 24, and seed 7 then falls on 17 cm descents (21 %). 10 ms delay is harmless. This is the case for the dynamics randomization runs.
+  - The same nominal cell gave s7 12 / 24 on the 17 cm pit in `robust/` (12-18) and 8 / 24 here: MuJoCo Warp is not deterministic, so single cells of 24 trials move by a few trials.
+  - **The camera gate does nothing.** Its mean is 0.505 (s7) / 0.49 (s4) in every condition, camera off included; per trial it stays within 0.496–0.513. The gate's output layer is close to its initialization (largest weight 0.23, bias ±0.16), so each channel stays near 0.5. The reason is architectural: the camera embedding enters the GRU ungated, and the gate only scales a skip path from the camera embedding to the action decoder, which the GRU already covers. The robustness to wrong or missing maps comes from training with faults and dropout through the GRU, not from the gate. Making the camera weight a real, adjustable quantity would need the gate in front of the GRU input and a supervision signal (for example the known per-episode fault / dropout flags), as the paper's reconstruction loss gives it.
+- 22:17 incident: the first restart of the queue loop also killed s13's job subshell (it was re-parented to PID 1 when the loop died, and the restart picked processes by "parent is PID 1"). Its held-out eval kept running as an orphan; `campaign/finish_s13.sh` waits for it and finishes the job (held-out screen, archive, `.done`). Fixed with `loop.pid` and a restart script that decides before killing.
+
+- `av_camGFT003drop_s2c` (`SuperMimic-Quad-Avoid-Go2/2026-12-21_07-14-01`, third attempt of Avoid seed 2): overall 209 / 240 (87 %); pit ascent with pillars L2 / L3 23 / 10 (15 s: 24 / 15); chicane 21 / 19; clean stairs 24 / 20 (4 falls); pillars 23 / 22. Weaker than seed 1; Avoid has the same seed spread as the stair task.
+
+#### Round 8 summary (2026-12-21 08:10)
+- Overnight on the L40S (22:00–08:06): Round 7 s14–s16 and 11 Round 8 jobs (B2 needed two restarts for memory, Avoid seed 2 three). Seeds 7 and 4 and 13 were also evaluated under dynamics mismatch, with gate values.
+- Picks:
+  - **Go2 stairs: `r7_camGFT003drop_D_s13`** (`2026-12-20_21-20-21`), now the §4 deployment checkpoint; TensorRT parity on the Orin pending.
+  - **B2 stairs: `b2_camGFT003drop_D_pb1024_s1`** (`SuperMimic-Quad-Stairs-B2/2026-12-21_00-53-52`): eval seeds 0–5 overall 570 / 576, 22 cm pit within 8 s 42 / 48, camera-off 16 cm pit 47 / 48. Train B2 with `--runner.policy.batch-size 1024` (2048 needs more than 44 GB). 1 of 2 seeds passes.
+  - **Go2 Avoid: `av_camGFT003drop_s1`** (`SuperMimic-Quad-Avoid-Go2/2026-12-21_01-32-07`): 95 % overall, 17 cm pit with pillars 19 / 24 at L3 (first batch XL 21 %). The robust recipe carries over to Avoid; seed 2 reached 87 %.
+- Findings:
+  1. The learned camera gate does nothing (≈ 0.5 in every condition): the camera weight is not adjustable, and robustness to bad maps comes from the GRU path trained with faults and dropout. A usable camera-weight knob needs the gate in front of the GRU and a supervision signal.
+  2. The 17 cm climb is fragile to the motor model. Dynamics randomization (3 seeds) keeps most of the climb under a 20 ms delay; policies without it lose most of it (s13 is the exception). PD gains 20 % low break the climb for every policy, DR included. No DR seed passed the camera-off fallback on held-out seeds.
+  3. The pit-focused curriculum (config P) raised the pit curriculum but not the share of seeds that climb 17 cm (1 / 4).
+  4. Seed spread dominates on every task (B2 s1 vs s2, Avoid s1 vs s2, DR s1–s3).
+- Not done: Go2-W (no model on the machines; needs the official model and wheel actions), Orin tests (offline).
+- Next steps:
+  1. Orin: `~/orin_bundle_r8` on the workstation holds the ONNX and recorded pit-climb inputs of go2_s13, go2_dr_s1, b2_s1 and avoid_s1 (ONNX / PyTorch parity ≤ 1.5e-6). Copy it to the device, run `bash bench_orin.sh ~/orin_bundle_r8` there, then `scripts/orin/compare_replay.py` per model.
+  2. Dynamics randomization: 6–8 more seeds, screened against the same targets plus `lag4`; consider a lower PD gain range (for example 0.7–1.2).
+  3. If a runtime camera weight is wanted: gate the GRU's camera input and supervise the gate with the per-episode fault / dropout flags.
+  4. More B2 and Avoid seeds before deploying either.
 
 ### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
 The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.

@@ -50,7 +50,27 @@ def run_dir(campaign, ws, name):
   return d if os.path.isabs(d) else os.path.join(ws, d)
 
 
+def avoid_line(d):
+  """Obstacle-avoidance run: success / falls / collisions per terrain over eval seeds 0-2."""
+  rows = screen_seeds.load(
+    [os.path.join(d, f"eval_suite_seed{s}_per_env.jsonl") for s in (0, 1, 2)]
+  )
+  if not rows:
+    return "  seeds 0-2: no eval results"
+  parts = []
+  for t in sorted({r["terrain"] for r in rows}):
+    v = [r for r in rows if r["terrain"] == t]
+    k = sum(r["outcome"] == "reached" for r in v)
+    f = sum(r["outcome"] == "fell" for r in v)
+    c = sum(bool(r.get("collided")) for r in v)
+    parts.append(f"{t} {k}/{len(v)} ({f}f {c}c)")
+  k = sum(r["outcome"] == "reached" for r in rows)
+  return f"  seeds 0-2: overall {k}/{len(rows)}; " + ", ".join(parts)
+
+
 def row_line(d, heldout):
+  if "Avoid" in d:
+    return avoid_line(d)
   seeds, sub = ((3, 4, 5), "heldout") if heldout else ((0, 1, 2), "")
   r = screen_seeds.screen(d, seeds, sub, TARGETS)
   c = lambda k: f"{r[k]['reached']}/{r[k]['n']}" if r[k]["n"] else "-"  # noqa: E731

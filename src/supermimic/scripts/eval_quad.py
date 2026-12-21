@@ -39,6 +39,7 @@ from mjlab.utils.lab_api.math import quat_from_euler_xyz, quat_mul
 from mjlab.utils.torch import configure_torch_backends
 
 import supermimic.tasks
+from supermimic.quad.env_cfgs import QuadTrainEnvOverrides, apply_train_env_overrides
 from supermimic.quad.goal_command import LocalGoalCommand, compute_body_goal_cmd
 from supermimic.quad.quad_learners import AnyQuadActor
 from supermimic.quad.quad_models import (
@@ -111,6 +112,12 @@ class EvalQuadConfig:
   y shift m, noise amplitude m); see ``query_spatial_cam_map``."""
   """Blank the camera map of a camera actor (every cell occluded), e.g. to test a policy
   trained with ``cam_dropout_prob`` as a blind policy."""
+  actuator_delay_lag: int | None = None
+  """Fixed motor command delay for every env, in physics steps (5 ms each), to test latency."""
+  pd_gain_scale: float | None = None
+  """Fixed scale of every actuator's Kp and Kd, to test a gain mismatch with the real robot."""
+  base_mass_add_kg: float | None = None
+  """Fixed mass added to the base body, in kg."""
   verify_onnx: bool = True
   record_video: bool = True
   video_path: str | None = None
@@ -372,6 +379,25 @@ def main() -> None:
   # ---- Environment: seeded curriculum grid, one trial case per env ----
   env_cfg = load_env_cfg(chosen_task, play=True)
   env_cfg.seed = cfg.seed
+  if (
+    cfg.actuator_delay_lag is not None
+    or cfg.pd_gain_scale is not None
+    or cfg.base_mass_add_kg is not None
+  ):
+    apply_train_env_overrides(
+      env_cfg,
+      QuadTrainEnvOverrides(
+        actuator_delay_lag=(cfg.actuator_delay_lag, cfg.actuator_delay_lag)
+        if cfg.actuator_delay_lag is not None
+        else None,
+        pd_gain_scale=(cfg.pd_gain_scale, cfg.pd_gain_scale)
+        if cfg.pd_gain_scale is not None
+        else None,
+        base_mass_add_kg=(cfg.base_mass_add_kg, cfg.base_mass_add_kg)
+        if cfg.base_mass_add_kg is not None
+        else None,
+      ),
+    )
   gen_cfg = (
     env_cfg.scene.terrain.terrain_generator
     if env_cfg.scene.terrain is not None
@@ -517,6 +543,14 @@ def main() -> None:
     )
 
   actor = actor.to(device).eval()
+  # Mean value of the learned camera gate (``actor_gated_fusion``) per step: how much of the
+  # camera embedding reaches the action decoder (1 = all, 0 = none).
+  gate_now: dict[str, torch.Tensor] = {}
+  cam_gate_mod = getattr(actor, "cam_gate", None)
+  if cam_gate_mod is not None:
+    cam_gate_mod.register_forward_hook(
+      lambda _m, _i, out: gate_now.__setitem__("g", torch.sigmoid(out).mean(dim=-1))
+    )
 
   # ---- Trials ----
   # Re-seed right before the reset so that spawns and noise do not depend on what ran above
@@ -557,6 +591,8 @@ def main() -> None:
   vel_err_sum = torch.zeros(num_envs, device=device)
   vel_err_cnt = torch.zeros(num_envs, device=device)
   vel_err_warmup = 40
+  gate_sum = torch.zeros(num_envs, device=device)
+  gate_cnt = torch.zeros(num_envs, device=device)
 
   cam_fault_t = (
     torch.tensor([cfg.cam_fault], device=device, dtype=torch.float32).expand(
@@ -628,6 +664,10 @@ def main() -> None:
         rec_h0 = h[cfg.video_env].float().cpu().numpy()
       t0 = time.perf_counter()
       actions, h = actor(proprio, cmd_in, cam_scan, h)
+      if "g" in gate_now:
+        running = (outcome == RUNNING).float()
+        gate_sum += gate_now["g"].float() * running
+        gate_cnt += running
       if device.startswith("cuda"):
         torch.cuda.synchronize()
       infer_times_ms.append((time.perf_counter() - t0) * 1000.0)
@@ -756,6 +796,9 @@ def main() -> None:
       rec["vel_err_mps"] = (
         round(float(vel_err_sum[i].item()) / cnt, 4) if cnt > 0 else None
       )
+    if cam_gate_mod is not None:
+      gc = float(gate_cnt[i].item())
+      rec["gate_mean"] = round(float(gate_sum[i].item()) / gc, 4) if gc > 0 else None
     records.append(rec)
 
   by_terrain: dict[str, dict] = {}
@@ -798,7 +841,13 @@ def main() -> None:
       "noisy_camera": cfg.noisy_camera,
       "camera_off": cfg.camera_off,
       "cam_fault": list(cfg.cam_fault) if cfg.cam_fault is not None else None,
+      "actuator_delay_lag": cfg.actuator_delay_lag,
+      "pd_gain_scale": cfg.pd_gain_scale,
+      "base_mass_add_kg": cfg.base_mass_add_kg,
     },
+    "gate_mean": round(float((gate_sum / gate_cnt.clamp(min=1)).mean().item()), 4)
+    if cam_gate_mod is not None
+    else None,
     "overall": overall,
     "by_terrain": by_terrain,
     "by_terrain_level": by_terrain_level,
