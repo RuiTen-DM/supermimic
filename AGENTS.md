@@ -213,6 +213,7 @@ Every collision primitive gets a visual twin, so the files need no meshes. Run `
 - **A2 and AS2 have no published low-level gains** (unitree_sdk2 has only sport-mode examples for them). Kp is set to 0.8 × the motor torque limit from the vendor MJCF (A2 120 / 180 Nm, AS2 60 / 90 Nm) and should be calibrated against the real robots. The other spec values (`nominal_base_height` = 0.95 × standing height, step caps, swing clearance, body spheres, head-camera position on the front of the base) are scaled from Go2 / B2.
 - **Policy batch for the 28 × 24 grid.** As for B2, the 28 × 24 camera grid (B2-W, A2) needs `--runner.policy.batch-size 1024` on the L40S.
 - **Other Unitree models.** `unitree_ros` also has A1, Aliengo, B1, Laikago and AS2-W, as URDF only; they are not converted.
+- **First seeds (2026-12-21, §6):** Go2-W passes the Go2 screening targets and the held-out check (`SuperMimic-Quad-Stairs-Go2W/2026-12-21_20-36-49`). B2-W and A2 fail on their tallest pit (22 / 20 cm) and need more seeds. AS2 fails broadly; check its estimated gains first.
 
 ### Unitree R1 Humanoid: Low-Speed, Fast-Response Velocity Baseline (PPO; added 2026-12-21)
 The SuperMimic world-model stack in this repo is quadruped-only (12 joints, four feet). Its humanoid part is motion tracking, which needs reference motions and a layer that turns commands into motions. The R1 baseline therefore uses mjlab's G1 flat velocity task with PPO (`rsl_rl`). The robot is swapped for R1 (`src/supermimic/humanoid/r1.py`), and the command profile is changed for a slow gait that follows commands quickly:
@@ -1165,7 +1166,7 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
 - Baseline pick: s2 (`2026-12-21_13-48-51_r1_lowspeed_l40s_s2`), faster on yaw (0.72 vs 1.56 s) and in the median.
 - Next: higher foot lift (a larger swing-height weight, or the air-time reward with its 0.5 m/s command threshold lowered); faster backward and turning starts; motor delay and PD-gain randomization as on the quadrupeds; R1 gains and torque limits from the real robot.
 
-### 2026-12-21 (evening, running) — R1 foot-lift variants and the four new quadrupeds on the L40S
+### 2026-12-21 (evening) — R1 foot-lift variants and the four new quadrupeds on the L40S
 - The user approved both at 16:50: an R1 foot-lift run, and the stair task of Go2-W, AS2, A2 and B2-W with one seed each.
 - Why the foot lift stays low: the swing-height term (`foot_swing_height`) costs `(peak / 0.10 − 1)²` per landing.
   - With the baseline weight −0.25 and a 2 cm peak, that is about −0.01 per second, against about +6 per second for velocity tracking.
@@ -1181,6 +1182,38 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   - A2 with policy batch 1024 fits: about 35.6 GB, 40.6 GB in total.
   - Sharing the GPU slows both. R1 takes 2.1–2.2 s per iteration instead of 0.9 s, and A2 14 s per 50 iterations instead of about 9.5 s alone.
   - Expected order: A2, then B2-W next to R1; then Go2-W and AS2 alone, ending around 22:30.
+- Timeline: A2 16:58–18:22, B2-W 17:59–19:20 (both next to R1), R1 runs 16:50–20:20 (3.5 h instead of 1.5 h because of the sharing), Go2-W 20:36–21:30 and AS2 21:30–22:21 alone. All quadruped runs pulled to `remote_logs/checkpoints/SuperMimic-Quad-Stairs-{Go2W,B2W,A2,AS2}/` (without `world_model.pt` and `critic.pt`), the R1 runs to `logs/rsl_rl/r1_velocity/`.
+- R1 results (step response, 32 envs, same protocol and seed as the baseline s2; no falls in any run):
+
+| | baseline s2 | `r1_lift_sw5_s2` | `r1_lift_sw5air_s2` |
+| :--- | :--- | :--- | :--- |
+| swing foot peak, median / p90 | 2.0 / 4.5 cm | 7.5 / 8.9 cm | 8.0 / 9.6 cm |
+| landings per second per env | 4.0 | 3.2 | 2.6 |
+| median time to 90 % (12 steps) | 0.48 s | 0.44 s | 0.38 s |
+| vx 0 → 0.5 m/s | 0.48 s | 0.48 s | 0.48 s |
+| vx 0 → −0.3 m/s | 1.60 s | not reached (−0.25 m/s) | not reached (−0.26 m/s) |
+| vy 0 → 0.25 m/s | 0.70 s | 0.84 s | 1.16 s |
+| yaw rate 0 → 0.8 rad/s | 0.72 s | 0.48 s | 0.12 s |
+| stops (vx, vy, yaw) | 0.10–0.56 s | 0.12–0.60 s | 0.12–0.46 s |
+
+  - Both variants lift the swing foot to 7.5–8 cm, close to the 10 cm target, with slower, longer steps; the training metric agrees (`Metrics/peak_height_mean` 7.1 cm, air time 0.19 s with the air-time reward).
+  - Tracking reward at the end is unchanged (linear 1.75–1.77, yaw 1.37–1.42), and the response got faster, except the backward start, which now settles at 84–87 % of −0.3 m/s, and the lateral start (0.84–1.16 s).
+  - Pick: `r1_lift_sw5air_s2` (`2026-12-21_16-50-48`), highest foot lift and fastest turning. The server still has the box-visual R1 file, so its videos show boxes; locally it plays with the meshes.
+- Quadruped results (one seed each, deployment recipe; eval L2 / L3 steps scale with each robot's step cap: pit `0.03 + k/3 × (cap − 0.03)`). Counts out of 24, falls in brackets; screening columns of `screen_seeds.py`, whose labels say 17 / 12 cm but mean the robot's L3 / L2:
+
+| Robot (step cap, L3 / L2 pit) | Run | Overall | L3 pit within 8 s / 15 s | L2 pit, camera off | L2 pit, map 8 cm low | L3 steep descent, camera off | Screen |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Go2-W (16 / 11.7 cm) | `2026-12-21_20-36-49` | 273 / 288 | 9 / 20 | 21 | 23 | 24 | **PASS**, held-out PASS |
+| Go2-W, held-out seeds 3–5 | | 280 / 288 | 16 / 22 | 21 | 24 | 24 | |
+| B2-W (22 / 15.7 cm) | `2026-12-21_17-59-50` | 273 / 288 | 9 (7) / 13 (10) | 24 | 24 | 21 (1) | fails on the 22 cm pit |
+| A2 (20 / 14.3 cm) | `2026-12-21_16-58-50` | 267 / 288 | 3 (11) / 12 (6) | 19 (1) | 23 | 11 (12) | fails |
+| AS2 (17 / 12.3 cm) | `2026-12-21_21-30-38` | 251 / 288 | 0 (1) / 1 (1) | 11 (3) | 16 (1) | 7 (15) | fails |
+
+  - Every robot walks flat, rough, slopes and the moderate stairs at 24 / 24. The differences are all on the tallest pit and steep descent.
+  - Go2-W (wheels locked, 19 kg) passes the Go2 targets on both eval sets without falls, on its first seed. Its tallest pit is 16 cm, 39 % of its 0.41 m standing height (Go2: 17 cm, 55 %). Weak points from `robust/`: 16 cm pit within 8 s with Kp, Kd ×0.8 0 / 24 and with the camera off 0 / 24; ×1.2 raises it to 22 / 24.
+  - B2-W and A2 climb out of their tallest pit in about half of the 15 s trials and fall in many of the failures. B2 (same 22 cm pit) had 1 passing seed of 2, so more seeds are the obvious next step for both.
+  - AS2 is the weakest: it does not climb its 17 cm pit at all (it stalls on the pit floor in the video), falls on 17 cm descents without the camera (15 / 24), and nominal steep descent at 17 cm is 14 / 24. Its 17 cm step is 50 % of its 0.34 m standing height, and its PD gains are estimates (0.8 × torque limit). Check the gains and the step cap before spending seeds on it.
+  - Curriculum at the end, pit level / top-two share: Go2-W 5.0 / 26 %, B2-W 5.1 / 31 %, A2 4.4 / 11 %, AS2 4.6 / 15 %.
 
 ### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
 The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.
