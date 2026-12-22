@@ -213,7 +213,7 @@ Every collision primitive gets a visual twin, so the files need no meshes. Run `
 - **A2 and AS2 have no published low-level gains** (unitree_sdk2 has only sport-mode examples for them). Kp is set to 0.8 × the motor torque limit from the vendor MJCF (A2 120 / 180 Nm, AS2 60 / 90 Nm) and should be calibrated against the real robots. The other spec values (`nominal_base_height` = 0.95 × standing height, step caps, swing clearance, body spheres, head-camera position on the front of the base) are scaled from Go2 / B2.
 - **Policy batch for the 28 × 24 grid.** As for B2, the 28 × 24 camera grid (B2-W, A2) needs `--runner.policy.batch-size 1024` on the L40S.
 - **Other Unitree models.** `unitree_ros` also has A1, Aliengo, B1, Laikago and AS2-W, as URDF only; they are not converted.
-- **First seeds (2026-12-21, §6):** Go2-W passes the Go2 screening targets and the held-out check (`SuperMimic-Quad-Stairs-Go2W/2026-12-21_20-36-49`). B2-W and A2 fail on their tallest pit (22 / 20 cm) and need more seeds. AS2 fails broadly; check its estimated gains first.
+- **First seeds (2026-12-21, §6):** Go2-W passes the Go2 screening targets and the held-out check (`SuperMimic-Quad-Stairs-Go2W/2026-12-21_20-36-49`). B2-W and A2 fail on their tallest pit (22 / 20 cm) and need more seeds. AS2 fails broadly; its gains and geometry were checked on 2026-12-22 and match Go2, so it gets more seeds too. Go2-W's ONNX passes the Orin TensorRT check (§4 Orin table).
 
 ### Unitree R1 Humanoid: Low-Speed, Fast-Response Velocity Baseline (PPO; added 2026-12-21)
 The SuperMimic world-model stack in this repo is quadruped-only (12 joints, four feet). Its humanoid part is motion tracking, which needs reference motions and a layer that turns commands into motions. The R1 baseline therefore uses mjlab's G1 flat velocity task with PPO (`rsl_rl`). The robot is swapped for R1 (`src/supermimic/humanoid/r1.py`), and the command profile is changed for a slow gait that follows commands quickly:
@@ -222,6 +222,9 @@ The SuperMimic world-model stack in this repo is quadruped-only (12 joints, four
 - G1's tracking terms (std 0.5 m/s and 0.71 rad/s, weight 2 each), plus narrow terms that reward closing small errors: `track_*_velocity_fine`, std 0.2 m/s and 0.3 rad/s, weight 1 each;
 - a fall penalty, `termination`, weight −200 (× dt = −4 per fall);
 - G1's `command_vel` curriculum is removed. It rewrites the command ranges from step 0 (vx ±1.0, yaw rate ±0.5) and from iteration 5000 (vx −1.5 … 2.0, yaw rate ±0.7), which would override the ranges above.
+- foot lift (default since 2026-12-22, from the run `r1_lift_sw5air_s2`): swing-height weight −5 (G1 −0.25) and the air-time reward at weight 0.5 for swings of 0.2–0.5 s whenever the command exceeds 0.1 (G1: off). G1's values gave a 2 cm swing, these about 8 cm.
+
+`SuperMimic-Velocity-Flat-R1-DR` is the same task with dynamics randomization in training: motor command delay 0–20 ms (0–4 physics steps, mjlab actuator delay) and Kp, Kd ×0.8–1.2 drawn at each reset. Its play config is nominal. `eval_velocity_step.py --actuator-delay-lag N --pd-gain-scale S` evaluates any R1 checkpoint under a fixed delay / gain scale.
 
 The rest is G1's task: rewards, pose priors, pushes, friction and COM randomization, PPO 512-256-128, 24 steps per env per iteration.
 
@@ -255,7 +258,7 @@ Play a checkpoint in the local simulator (MuJoCo Warp, one env is enough on the 
 - `--viewer native` opens a MuJoCo window on the desktop, with random commands only.
 - `nav_sim/` cannot run R1: it is built around the quadruped ONNX contract.
 
-Timing: on the L40S, 4096 envs (98 k env steps per iteration) take 0.54 s per iteration alone and 0.94 s each with two runs side by side, so 10000 iterations (≈ 1 B env steps, about G1's budget) take 1.5 h alone or 2.6 h for two seeds together; a run needs about 2.5 GB of GPU memory. On the workstation's RTX 3050 Ti, 2048 envs take 1.0–1.15 s per iteration. `scripts/r1_server_train.sh <run-name> <num-envs> <iters> [args]` (installed on the server as `campaign/r1_server_train.sh`) trains and then runs the step-response eval with video.
+Timing: on the L40S, 4096 envs (98 k env steps per iteration) take 0.54 s per iteration alone and 0.94 s each with two runs side by side, so 10000 iterations (≈ 1 B env steps, about G1's budget) take 1.5 h alone or 2.6 h for two seeds together; a run needs about 2.5 GB of GPU memory. On the workstation's RTX 3050 Ti, 2048 envs take 1.0–1.15 s per iteration. `[TASK=<task id>] scripts/r1_server_train.sh <run-name> <num-envs> <iters> [args]` (installed on the server as `campaign/r1_server_train.sh`) trains and then runs the step-response eval with video, plus the same eval with a 20 ms motor delay (`step_response_lag4.json`) and with Kp, Kd ×0.8 (`step_response_kp08.json`). Next to a quadruped camera job an R1 run takes 2.1–2.8 s per iteration.
 
 ### Deploy and Benchmark on the Jetson Orin Nano
 Tested on an Orin Nano 8GB developer kit (Super): JetPack 6 (L4T R36.5), TensorRT 10.3, power mode MAXN_SUPER. The navcore/tinynav stack was running on the device during the tests.
@@ -280,7 +283,7 @@ FP32_LABELS="<label>" bash bench_orin.sh <work>      # trtexec build + 15 s benc
 .venv/bin/python scripts/orin/compare_replay.py <run>/policy_quad_deploy.onnx <work>/inputs/<label>.npz <work>/results/replay_<label>_fp16.npz
 ```
 
-Results (batch 1). GPU compute and host latency come from `trtexec`. The loop step is one Python control step in `trt_replay.py`: copy the inputs to the device, run the engine, copy the actions back, and feed `h_out` into `h_in`. The parity column is the largest action difference to ONNX Runtime FP32 over a recorded pit climb (231–398 steps, GRU state fed back; for the Avoid actor a climb out of the pit with pillars, for B2 a 22 cm pit); the actions span about ±4.
+Results (batch 1). GPU compute and host latency come from `trtexec`. The loop step is one Python control step in `trt_replay.py`: copy the inputs to the device, run the engine, copy the actions back, and feed `h_out` into `h_in`. The parity column is the largest action difference to ONNX Runtime FP32 over a recorded pit climb (231–398 steps, GRU state fed back; for the Avoid actor a climb out of the pit with pillars, for B2 a 22 cm pit, for Go2-W a 16 cm pit); the actions span about ±4.
 
 | Model | Actor params | GPU compute median / p99 (ms) | Host latency median (ms) | Loop step median / p99 (ms) | FP16 engine | Max action diff (mean) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -288,6 +291,7 @@ Results (batch 1). GPU compute and host latency come from `trtexec`. The loop st
 | Stairs camera medium, dynamics randomization (`2026-12-21_00-09-41`, Round 8 DR s1), FP16 | 3.55 M | 0.61 / 0.61 | 0.63 | 0.84 / 1.05 | 7.8 MB | 6.2e-3 (1.0e-3) |
 | B2 stairs camera medium (`SuperMimic-Quad-Stairs-B2/2026-12-21_00-53-52`, 2016-D camera input), FP16 | 3.55 M | 0.62 / 0.63 | 0.65 | 0.85 / 1.03 | 7.8 MB | 8.4e-3 (9.5e-4) |
 | Avoid camera medium, robust recipe (`SuperMimic-Quad-Avoid-Go2/2026-12-21_01-32-07`), FP16 | 3.55 M | 0.61 / 0.62 | 0.63 | 0.84 / 1.03 | 7.8 MB | 6.1e-3 (9.2e-4) |
+| Go2-W stairs camera medium (`SuperMimic-Quad-Stairs-Go2W/2026-12-21_20-36-49`, wheels locked), FP16 | 3.55 M | 0.61 / 0.61 | 0.63 | 0.84 / 1.20 | 7.8 MB | 5.6e-3 (9.9e-4) |
 | Stairs camera medium, Round 6 pick (`2026-12-18_18-27-08`), FP16 | 3.55 M | 0.61 / 0.61 | 0.63 | 0.85 / 1.32 | 7.8 MB | 9.4e-3 (9.9e-4) |
 | Stairs camera medium, Round 5 pick (`2026-12-18_11-58-43`), FP16 | 3.55 M | 0.61 / 0.62 | 0.63 | 0.84 / 1.07 | 7.8 MB | 8.8e-3 (9.5e-4) |
 | same, FP32 (TF32 allowed) | | 0.66 / 0.67 | 0.68 | 0.87 / 1.08 | 14.3 MB | 2.6e-3 (4.6e-5) |
@@ -1212,8 +1216,45 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   - Every robot walks flat, rough, slopes and the moderate stairs at 24 / 24. The differences are all on the tallest pit and steep descent.
   - Go2-W (wheels locked, 19 kg) passes the Go2 targets on both eval sets without falls, on its first seed. Its tallest pit is 16 cm, 39 % of its 0.41 m standing height (Go2: 17 cm, 55 %). Weak points from `robust/`: 16 cm pit within 8 s with Kp, Kd ×0.8 0 / 24 and with the camera off 0 / 24; ×1.2 raises it to 22 / 24.
   - B2-W and A2 climb out of their tallest pit in about half of the 15 s trials and fall in many of the failures. B2 (same 22 cm pit) had 1 passing seed of 2, so more seeds are the obvious next step for both.
-  - AS2 is the weakest: it does not climb its 17 cm pit at all (it stalls on the pit floor in the video), falls on 17 cm descents without the camera (15 / 24), and nominal steep descent at 17 cm is 14 / 24. Its 17 cm step is 50 % of its 0.34 m standing height, and its PD gains are estimates (0.8 × torque limit). Check the gains and the step cap before spending seeds on it.
+  - AS2 is the weakest: it does not climb its 17 cm pit at all (it stalls on the pit floor in the video), falls on 17 cm descents without the camera (15 / 24), and nominal steep descent at 17 cm is 14 / 24. Its PD gains are estimates (0.8 × torque limit). The 2026-12-22 check below found its gains and geometry in line with Go2's.
   - Curriculum at the end, pit level / top-two share: Go2-W 5.0 / 26 %, B2-W 5.1 / 31 %, A2 4.4 / 11 %, AS2 4.6 / 15 %.
+
+### 2026-12-22 — More B2-W / A2 / AS2 seeds, AS2 check, R1 with dynamics randomization, Go2-W on the Orin (running)
+- The user approved, in this order:
+  1. more seeds of B2-W and A2;
+  2. a local check of AS2's gains and step cap;
+  3. a new R1 round (backward start, motor delay and gain randomization, the meshed R1 file on the server);
+  4. the Orin check of Go2-W.
+- Queue (`campaign/queue.txt`, same recipe as their seed 1, policy batch 1024): `b2w_…_pb1024_s{2,3,4}` and `a2_…_pb1024_s{2,3,4}`, interleaved. B2-W s2 started at 09:50 (server clock) with 35.8 GB. Each job takes about 50 min of training next to the R1 runs plus about 17 min of eval.
+- AS2 check (local, default pose thigh 0.8 / calf −1.5):
+
+| | Go2 | Go2-W | AS2 | A2 |
+| :--- | :--- | :--- | :--- | :--- |
+| thigh / calf length | 0.213 / 0.213 m | 0.213 / 0.213 m | 0.212 / 0.213 m | 0.275 / 0.275 m |
+| base to foot at the default pose | 0.311 m | 0.322 m | 0.311 m | 0.402 m |
+| mass; torque limit hip+thigh / calf | 15.2 kg; 23.5 / 45 Nm | 19.1 kg; 23.5 / 45 Nm | 20.7 kg; 60 / 90 Nm | 40.1 kg; 120 / 180 Nm |
+| PD natural frequency hip / thigh / calf | 3.6 / 3.8 / 6.2 Hz | 1.8 / 1.9 / 3.6 Hz | 4.6 / 4.8 / 6.4 Hz | 4.5 / 4.8 / 9.1 Hz |
+| damping ratio hip / thigh / calf | 0.57 / 0.60 / 0.97 | 0.28 / 0.30 / 0.56 | 0.49 / 0.51 / 0.72 | 0.45 / 0.48 / 1.02 |
+| joint friction loss (vendor MJCF) | 0 | 0 | 1 / 1 / 2 Nm | 1 / 1 / 3 Nm |
+
+  - Frequencies use the diagonal of the mass matrix at the default pose, including the armature.
+  - AS2 has Go2's legs, so its 17 cm pit is exactly as tall relative to the leg as Go2's (55 % of 0.311 m). The 0.34 m "standing height" in the robot table was measured differently and overstated it.
+  - It has more torque per kilogram than Go2, and its PD loop is as fast and as damped as Go2's. Go2-W, which passed, has a much slower loop (1.8–3.6 Hz).
+  - Its first seed's overall 251 / 288 lies inside the Go2 seed range of the same recipe (243–282).
+  - So nothing points to the gains or the step cap; the first seed looks like a bad seed. Queued `as2_camGFT003drop_D_s{2,3}` with the unchanged recipe, needing the GPU alone (43 GB), after the B2-W / A2 seeds.
+- R1 round 2:
+  - The foot-lift settings of `r1_lift_sw5air_s2` became the task defaults.
+  - New task `SuperMimic-Velocity-Flat-R1-DR`, motor delay 0–20 ms and Kp, Kd ×0.8–1.2 (§4).
+  - The meshed R1 file and the new code were synced to the server.
+  - Two runs, seed 2, 4096 envs × 10000 iterations, next to the quadruped queue (2.8 s per iteration, about 8 h):
+    - `r1_dr_s2` (`2026-12-22_09-57-28`);
+    - `r1_dr_fine01_s2` (`2026-12-22_09-57-48`), the same with the narrow linear tracking term at std 0.1 instead of 0.2, aimed at the backward start. The lift runs settle at −0.25 m/s for −0.3, an error the std-0.2 term barely penalizes: exp(−0.05² / 0.2²) = 0.94.
+  - The pick `r1_lift_sw5air_s2` under a 20 ms delay and Kp, Kd ×0.8 together (local, 8 envs, no pushes): no falls, median response 0.48 s, swing peak 8.3 cm. Its delay-only and gain-only evals follow with the R1 runs.
+- Go2-W on the Orin Nano (10:00–10:02):
+  - Inputs recorded locally: 16 cm pit, eval seed 0, env 0, 271 steps (`~/orin_bundle_go2w`). ONNX / PyTorch parity 1.5e-6.
+  - FP16 engine 7.8 MB; GPU compute 0.61 ms (median and p99); host latency 0.63 ms; Python loop step 0.84 / 1.20 ms (median / p99).
+  - Largest action difference to ONNX Runtime over the replay 5.6e-3 (mean 9.9e-4); first 50 steps 4.6e-3, last 50 steps 4.8e-3, so no drift.
+  - The same numbers as the Go2 picks.
 
 ### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
 The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.

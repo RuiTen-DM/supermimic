@@ -56,6 +56,10 @@ class Args:
   out: str = "step_response.json"
   video_path: str | None = None
   """Film env 0 through the whole sequence (every second control step)."""
+  actuator_delay_lag: int = 0
+  """Fixed motor command delay in physics steps (5 ms each), for robustness checks."""
+  pd_gain_scale: float = 1.0
+  """Fixed scale on every actuator's Kp and Kd, for robustness checks."""
   video_width: int = 640
   video_height: int = 480
   video_distance_m: float = 3.0
@@ -77,6 +81,15 @@ def main() -> None:
   if hasattr(twist_cfg, "init_velocity_prob"):
     twist_cfg.init_velocity_prob = 0.0
   agent_cfg = load_rl_cfg(args.task)
+  if args.actuator_delay_lag or args.pd_gain_scale != 1.0:
+    from supermimic.humanoid.r1 import apply_r1_dynamics_randomization
+
+    apply_r1_dynamics_randomization(
+      env_cfg,
+      delay_lag=(args.actuator_delay_lag,) * 2 if args.actuator_delay_lag else None,
+      pd_gain_scale=(args.pd_gain_scale,) * 2 if args.pd_gain_scale != 1.0 else None,
+      delay_hold_prob=1.0,
+    )
 
   env_cfg.viewer.env_idx = 0
   env_cfg.viewer.width = args.video_width
@@ -188,6 +201,8 @@ def main() -> None:
     "task": args.task,
     "checkpoint": args.checkpoint,
     "num_envs": args.num_envs,
+    "actuator_delay_lag": args.actuator_delay_lag,
+    "pd_gain_scale": args.pd_gain_scale,
     "fall_rate": round(float(fell.float().mean()), 3),
     "t90_s_median": round(float(np.median(t90)), 3) if t90 else None,
     "t90_s_max": round(float(np.max(t90)), 3) if t90 else None,

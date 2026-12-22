@@ -7,7 +7,13 @@ these changes for a slow gait that follows command changes quickly:
   controller); 15 % standing envs;
 - commands resampled every 1-3 s instead of 3-8 s, so the policy is trained on frequent steps;
 - G1's velocity-tracking terms (std 0.5 m/s, 0.71 rad/s) plus narrow ones (std 0.2 m/s and 0.3 rad/s,
-  weight 1 each) that reward closing small errors, and a fall penalty (-200 x dt).
+  weight 1 each) that reward closing small errors, and a fall penalty (-200 x dt);
+- foot lift (since 2026-12-22, from the run ``r1_lift_sw5air_s2``): swing-height weight -5 (G1: -0.25) and
+  the air-time reward at weight 0.5 for swings of 0.2-0.5 s whenever the command exceeds 0.1 (G1: off).
+  G1's values gave a 2 cm swing; these give about 8 cm.
+
+``dynamics_randomization=True`` (task ``SuperMimic-Velocity-Flat-R1-DR``) adds a motor command delay of
+0-20 ms and Kp, Kd scaled by 0.8-1.2 at each reset, for training only; its play config is nominal.
 
 R1 has 24 joints (legs 6 + 6, waist roll and yaw, arms 5 + 5). Its motors are not published: the gains
 use G1's per-motor armature and 10 Hz natural frequency (mjlab's G1 convention) and the torque limits of
@@ -16,6 +22,7 @@ the official R1 MJCF (88 / 139 / 50 / 25 Nm), which equal G1's. Calibrate agains
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import mujoco
@@ -24,6 +31,7 @@ from mjlab.asset_zoo.robots.unitree_g1 import g1_constants as g1
 from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
+from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.tasks.velocity import mdp
 from mjlab.tasks.velocity.config.g1.env_cfgs import unitree_g1_flat_env_cfg
@@ -105,7 +113,9 @@ def get_r1_robot_cfg() -> EntityCfg:
   )
 
 
-def r1_velocity_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+def r1_velocity_flat_env_cfg(
+  play: bool = False, dynamics_randomization: bool = False
+) -> ManagerBasedRlEnvCfg:
   """mjlab's G1 flat velocity task with the R1 robot and a slow, fast-response command profile."""
   cfg = unitree_g1_flat_env_cfg(play=play)
   cfg.scene.entities = {"robot": get_r1_robot_cfg()}
@@ -150,4 +160,45 @@ def r1_velocity_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     params={"command_name": "twist", "std": 0.3},
   )
   cfg.rewards["termination"] = RewardTermCfg(func=envs_mdp.is_terminated, weight=-200.0)
+  # Foot lift: with G1's weights the swing foot rose only 2 cm (r1_lowspeed_l40s_s{1,2}).
+  cfg.rewards["foot_swing_height"].weight = -5.0
+  air = cfg.rewards["air_time"]
+  air.weight = 0.5
+  air.params["command_threshold"] = 0.1
+  air.params["threshold_min"] = 0.2
+  if dynamics_randomization and not play:
+    apply_r1_dynamics_randomization(cfg, delay_lag=(0, 4), pd_gain_scale=(0.8, 1.2))
   return cfg
+
+
+def apply_r1_dynamics_randomization(
+  cfg: ManagerBasedRlEnvCfg,
+  delay_lag: tuple[int, int] | None = None,
+  pd_gain_scale: tuple[float, float] | None = None,
+  delay_hold_prob: float = 0.9,
+) -> None:
+  """Motor command delay in physics steps (5 ms each) and a Kp, Kd scale drawn at each reset.
+
+  Fixed values for evaluation: ``delay_lag=(n, n)``, ``pd_gain_scale=(s, s)``.
+  """
+  from mjlab.envs.mdp import dr
+
+  if delay_lag is not None:
+    lo, hi = int(delay_lag[0]), int(delay_lag[1])
+    robot = cfg.scene.entities["robot"]
+    art = robot.articulation
+    assert art is not None
+    acts = tuple(
+      replace(a, delay_min_lag=lo, delay_max_lag=hi, delay_hold_prob=delay_hold_prob)
+      for a in art.actuators
+    )
+    cfg.scene.entities["robot"] = replace(
+      robot, articulation=replace(art, actuators=acts)
+    )
+  if pd_gain_scale is not None:
+    lo_s, hi_s = float(pd_gain_scale[0]), float(pd_gain_scale[1])
+    cfg.events["pd_gains"] = EventTermCfg(
+      func=dr.pd_gains,
+      mode="reset",
+      params={"kp_range": (lo_s, hi_s), "kd_range": (lo_s, hi_s), "operation": "scale"},
+    )

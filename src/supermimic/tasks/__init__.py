@@ -71,16 +71,20 @@ def _register_r1() -> None:
 
   from supermimic.humanoid.r1 import r1_velocity_flat_env_cfg
 
-  try:
-    register_mjlab_task(
-      task_id="SuperMimic-Velocity-Flat-R1",
-      env_cfg=r1_velocity_flat_env_cfg(),
-      play_env_cfg=r1_velocity_flat_env_cfg(play=True),
-      rl_cfg=replace(unitree_g1_ppo_runner_cfg(), experiment_name="r1_velocity"),
-      runner_cls=VelocityOnPolicyRunner,
-    )
-  except ValueError:
-    pass
+  for task_id, dr in (
+    ("SuperMimic-Velocity-Flat-R1", False),
+    ("SuperMimic-Velocity-Flat-R1-DR", True),
+  ):
+    try:
+      register_mjlab_task(
+        task_id=task_id,
+        env_cfg=r1_velocity_flat_env_cfg(dynamics_randomization=dr),
+        play_env_cfg=r1_velocity_flat_env_cfg(play=True),
+        rl_cfg=replace(unitree_g1_ppo_runner_cfg(), experiment_name="r1_velocity"),
+        runner_cls=VelocityOnPolicyRunner,
+      )
+    except ValueError:
+      pass
 
 
 _register_r1()
