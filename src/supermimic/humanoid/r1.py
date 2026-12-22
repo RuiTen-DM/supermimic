@@ -15,9 +15,12 @@ these changes for a slow gait that follows command changes quickly:
 ``dynamics_randomization=True`` (task ``SuperMimic-Velocity-Flat-R1-DR``) adds a motor command delay of
 0-20 ms and Kp, Kd scaled by 0.8-1.2 at each reset, for training only; its play config is nominal.
 
-R1 has 24 joints (legs 6 + 6, waist roll and yaw, arms 5 + 5). Its motors are not published: the gains
-use G1's per-motor armature and 10 Hz natural frequency (mjlab's G1 convention) and the torque limits of
-the official R1 MJCF (88 / 139 / 50 / 25 Nm), which equal G1's. Calibrate against the real robot.
+R1 has 24 joints (legs 6 + 6, waist roll and yaw, arms 5 + 5). Unitree publishes its own R1 gains in
+unitree_rl_mjlab (hips, knees, waist 100 / 2, ankles 40 / 2; see AGENTS.md); they are not used here. The gains
+use G1's per-motor armature and 10 Hz natural frequency (mjlab's G1 convention) and the motor limits of
+the official R1 MJCF (88 / 139 / 50 / 25 Nm), which equal G1's. The MJCF also limits each joint
+(actuatorfrcrange 60 / 50 / 33 Nm) and the smaller limit applies in simulation, so hips and knees get at most
+60 Nm. Calibrate against the real robot.
 """
 
 from __future__ import annotations

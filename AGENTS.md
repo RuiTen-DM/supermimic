@@ -25,6 +25,7 @@ supermimic/
 │   ├── watch_campaign.sh                  # Workstation-side watcher: polls the server every 2 min and prints one line per queue event
 │   ├── convert_unitree_r1.py              # Converts the official Unitree R1 MJCF (24 real joints) into the humanoid asset (box collisions, decimated official visual meshes)
 │   ├── r1_server_train.sh                 # Server: train the R1 velocity task, then run its step-response eval with video
+│   ├── lafan1_csv_to_npz.py               # LAFAN1 G1 retarget CSVs -> mjlab motion .npz per clip, without W&B (for SuperMimic-*-G1 --motion-file)
 │   ├── convert_unitree_mjcf.py            # Converts Unitree MJCFs (Go2-W, B2-W, A2, AS2) into quad assets with the stack's names, sites and sensors
 │   ├── orin/                              # Jetson tools: bench_orin.sh (TensorRT build + trtexec + replay), trt_replay.py (recurrent replay, numpy + TensorRT only), compare_replay.py (parity vs ONNX Runtime)
 │   └── run_xl_train.sh                    # Full 4000-iteration XL (24.64M) L40S training script
@@ -210,7 +211,11 @@ Every collision primitive gets a visual twin, so the files need no meshes. Run `
 | AS2 | unitree_mujoco @ 1eb6642 | 20.7 kg | 0.34 m (0.8, −1.5) | sphere, r 0.028 m | 50 / 1.5, 70 / 2 (estimated) | 0.17 m | 24 × 20 |
 
 - **Wheels are locked.** The wheel joints are removed, so each wheel is a round foot and the robot is a 12-DoF quadruped with the same ONNX contract as Go2 / B2. Driving the wheels needs a wheel-velocity action, observations without wheel angles, and rewards for rolling; none of that exists yet.
-- **A2 and AS2 have no published low-level gains** (unitree_sdk2 has only sport-mode examples for them). Kp is set to 0.8 × the motor torque limit from the vendor MJCF (A2 120 / 180 Nm, AS2 60 / 90 Nm) and should be calibrated against the real robots. The other spec values (`nominal_base_height` = 0.95 × standing height, step caps, swing clearance, body spheres, head-camera position on the front of the base) are scaled from Go2 / B2.
+- **Official A2 / AS2 parameters exist** in `unitreerobotics/unitree_rl_mjlab` (commit in `~/Code/third_party/unitree_rl_mjlab_ref/COMMIT`; found 2026-12-22, an earlier version of this line said there were none). Our assets do not use them yet:
+  - A2: Kp / Kd 100 / 4 and 150 / 6, torque 120 / 180 Nm, armature 0.03, default pose 0.9 / −1.8, 40.1 kg. Ours has less damping.
+  - AS2: Kp / Kd 40 / 2 and 60 / 3, torque 50 / 75 Nm, armature 0.026 / 0.038, default pose 0.9 / −1.8, **17.6 kg**. Ours: 60 / 90 Nm and 20.7 kg (`unitree_mujoco`), so 20 % more torque and 3 kg more mass.
+  - Neither official model has joint friction loss; ours has 1–3 Nm from `unitree_mujoco`.
+- How our estimates were set: Kp is 0.8 × the motor torque limit from the vendor MJCF (A2 120 / 180 Nm, AS2 60 / 90 Nm) and should be calibrated against the real robots. The other spec values (`nominal_base_height` = 0.95 × standing height, step caps, swing clearance, body spheres, head-camera position on the front of the base) are scaled from Go2 / B2.
 - **Policy batch for the 28 × 24 grid.** As for B2, the 28 × 24 camera grid (B2-W, A2) needs `--runner.policy.batch-size 1024` on the L40S.
 - **Other Unitree models.** `unitree_ros` also has A1, Aliengo, B1, Laikago and AS2-W, as URDF only; they are not converted.
 - **First seeds (2026-12-21, §6):** Go2-W passes the Go2 screening targets and the held-out check (`SuperMimic-Quad-Stairs-Go2W/2026-12-21_20-36-49`). B2-W and A2 fail on their tallest pit (22 / 20 cm) and need more seeds. AS2 fails broadly; its gains and geometry were checked on 2026-12-22 and match Go2, so it gets more seeds too. Go2-W's ONNX passes the Orin TensorRT check (§4 Orin table).
@@ -236,8 +241,22 @@ R1 model and gains:
   - Before 2026-12-21 evening the visuals were box twins of the collision geoms, and the collision geoms were in group 0.
   - Masses, inertias, collision geoms and joints are identical to the box-only file (checked), so the policies trained on it are unaffected. Step response with 8 envs: median 0.50 s, swing peak 2.1 cm.
   - The one difference for new runs: the foot height rays (group 0 only) can no longer hit the robot's own collision boxes.
-- The model's torque limits are identical to G1's (88 / 139 / 50 / 25 Nm), and its mass is 28.9 kg. Both may not match the real R1.
-- Gains use G1's motor armatures at 10 Hz natural frequency, the mjlab G1 convention. They are not R1 data; calibrate them against the robot.
+- The official MJCF has two torque limits: motors 88 / 139 / 50 / 25 Nm (equal to G1's) and joints 60 / 50 / 33 Nm (`actuatorfrcrange`). The smaller one applies in simulation: hips, knees and waist yaw 60, ankles and waist roll 50, arms 25 Nm. (Corrected 2026-12-22: this line named only the motor limits. The trained R1 policies always ran under both, so they are unaffected.) Unitree's own R1 URDF (`unitree_ros`, updated 2026-10-23) gives the same joint limits: hips, knees and waist 60, ankles 50, shoulder pitch / roll 60, other arm joints 33 Nm; so only the waist roll (50) and arms (25) are set lower here. Mass 28.9 kg (URDF 29.1 kg). None of this is checked against a real R1.
+  - Do not "correct" the 88 / 139 Nm in `R1_ACTUATORS` for existing checkpoints: `R1_ACTION_SCALE` is computed from them, so changing them changes what every trained policy's actions mean.
+- Gains use G1's motor armatures at 10 Hz natural frequency, the mjlab G1 convention. They are not R1 data. Unitree's own R1 values (`unitree_rl_mjlab`, `r1_constants.py`, and the same Kp / Kd in its real-robot `deploy.yaml`; found 2026-12-22):
+
+| Joint | Ours Kp / Kd | Official Kp / Kd | Armature ours / official |
+| :--- | :--- | :--- | :--- |
+| hip pitch, hip yaw | 40 / 2.6 | 100 / 2 | 0.010 / 0.01 |
+| hip roll, knee | 99 / 6.3 | 100 / 2 | 0.025 / 0.01 |
+| ankle | 29 / 1.8 | 40 / 2 | 0.007 / 0.01 |
+| waist roll / yaw | 29 / 1.8, 40 / 2.6 | 100 / 2 | 0.007, 0.010 / 0.01 |
+| shoulder pitch, roll | 14 / 0.9 | 40 / 2 | 0.004 / 0.01 |
+| other arm joints | 14 / 0.9 | 20 / 1 | 0.004 / 0.01 |
+
+  - Kp and Kd are commands sent to the motors, so a policy must be deployed with the gains it was trained with (they are in the ONNX metadata, with the action scale). The official armature is 0.01 for every joint, which looks like a nominal value; only G1 has published rotor inertias and gear ratios.
+  - Our policies do not depend on the armature: `r1_dr_s2` with the official values, ×0.5 and ×2 had no falls (pushes, 1792 env-seconds each) and the same velocity error; with the official values plus 20 ms delay and Kp, Kd ×0.8 also none.
+  - **Deployment gap:** our R1 actor observes `base_lin_vel`, which the robot cannot measure directly. The official deployed policy uses gyro, projected gravity, command, gait phase (0.6 s), joint positions / velocities and the last action.
 - Standing: the pelvis is 0.716 m above the soles in the knees-bent spawn pose.
 
 ```bash
@@ -259,6 +278,21 @@ Play a checkpoint in the local simulator (MuJoCo Warp, one env is enough on the 
 - `nav_sim/` cannot run R1: it is built around the quadruped ONNX contract.
 
 Timing: on the L40S, 4096 envs (98 k env steps per iteration) take 0.54 s per iteration alone and 0.94 s each with two runs side by side, so 10000 iterations (≈ 1 B env steps, about G1's budget) take 1.5 h alone or 2.6 h for two seeds together; a run needs about 2.5 GB of GPU memory. On the workstation's RTX 3050 Ti, 2048 envs take 1.0–1.15 s per iteration. `[TASK=<task id>] scripts/r1_server_train.sh <run-name> <num-envs> <iters> [args]` (installed on the server as `campaign/r1_server_train.sh`) trains and then runs the step-response eval with video, plus the same eval with a 20 ms motor delay (`step_response_lag4.json`) and with Kp, Kd ×0.8 (`step_response_kp08.json`). Next to a quadruped camera job an R1 run takes 2.1–2.8 s per iteration.
+
+### Humanoid Motion Tracking (G1 dance + walking; preparation, 2026-12-22)
+Upstream SuperMimic's own task: `SuperMimic-GenCoord-G1` / `SuperMimic-MaxCoord-G1` (mjlab G1 tracking, world model + BPTT). It trains on local motion files without W&B:
+```bash
+# LAFAN1 G1 retargets (40 clips, 2.45 h; dance 25 min, walk 48 min; CC BY-NC-ND 4.0, non-commercial)
+#   workstation: ~/Code/data/lafan1_g1 (CSV, sha256-checked against NablaPO's list) and ~/Code/data/lafan1_g1_npz
+#   server:      /root/gpufree-data/data/lafan1_g1{,_npz}
+.venv/bin/python scripts/lafan1_csv_to_npz.py ~/Code/data/lafan1_g1 ~/Code/data/lafan1_g1_npz
+WANDB_MODE=disabled .venv/bin/python src/supermimic/scripts/train.py SuperMimic-GenCoord-G1 \
+  --motion-file "<dir>/*.npz" --num-envs 4096 --runner.actor-obs proprio --runner.history-length 10 --runner.run-name <name>
+```
+- `--runner.actor-obs proprio --runner.history-length 10` is the paper's deployable actor (sensor proprio history, no privileged state).
+- `--runner.slot-mix` gives a share of the envs to the velocity encoder. In this code it is the paper's distillation baseline (commands read from the reference motion, motion-tracking reward); the RL-trained velocity encoder of the paper is not released.
+- A workstation smoke run (8 dance clips, 256 envs, 40 iterations, small batches) trains world model and policy end to end. The first iterations spend about 10 min in `torch.compile` on the laptop CPU.
+- Alternative: ∇PO / NablaMimic (`~/Code/NablaPO`, Apache-2.0, JAX + NablaEngine). Its demo `configs/demos/joint_joystick_lafan1.toml` trains one G1 policy for velocity commands and all LAFAN1 clips (H100: 50 min, 42.7 GB peak; clip return 0.870, 0 failed clips, joystick planar error 0.013 m/s). It is G1-only, needs Python 3.12 and nvcc 12.x (server: `/usr/local/cuda/bin/nvcc` 12.8; workstation: `~/miniconda3/envs/metacam3dgs/bin/nvcc` 12.8), and its setup clones from GitHub, which the server cannot reach. Not installed yet.
 
 ### Deploy and Benchmark on the Jetson Orin Nano
 Tested on an Orin Nano 8GB developer kit (Super): JetPack 6 (L4T R36.5), TensorRT 10.3, power mode MAXN_SUPER. The navcore/tinynav stack was running on the device during the tests.
@@ -1219,14 +1253,14 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   - AS2 is the weakest: it does not climb its 17 cm pit at all (it stalls on the pit floor in the video), falls on 17 cm descents without the camera (15 / 24), and nominal steep descent at 17 cm is 14 / 24. Its PD gains are estimates (0.8 × torque limit). The 2026-12-22 check below found its gains and geometry in line with Go2's.
   - Curriculum at the end, pit level / top-two share: Go2-W 5.0 / 26 %, B2-W 5.1 / 31 %, A2 4.4 / 11 %, AS2 4.6 / 15 %.
 
-### 2026-12-22 — More B2-W / A2 / AS2 seeds, AS2 check, R1 with dynamics randomization, Go2-W on the Orin (running)
+### 2026-12-22 — More B2-W / A2 / AS2 seeds, AS2 check, R1 with dynamics randomization, Go2-W on the Orin (paused)
 - The user approved, in this order:
   1. more seeds of B2-W and A2;
   2. a local check of AS2's gains and step cap;
   3. a new R1 round (backward start, motor delay and gain randomization, the meshed R1 file on the server);
   4. the Orin check of Go2-W.
 - Queue (`campaign/queue.txt`, same recipe as their seed 1, policy batch 1024): `b2w_…_pb1024_s{2,3,4}` and `a2_…_pb1024_s{2,3,4}`, interleaved. B2-W s2 started at 09:50 (server clock) with 35.8 GB. Each job takes about 50 min of training next to the R1 runs plus about 17 min of eval.
-- AS2 check (local, default pose thigh 0.8 / calf −1.5):
+- AS2 check (local, default pose thigh 0.8 / calf −1.5). Superseded in part on 2026-12-22 16:40: Unitree's official AS2 parameters differ from ours in torque limit, damping and mass (§4 "Other Unitree Quadrupeds"), so "nothing points to the gains" below no longer holds:
 
 | | Go2 | Go2-W | AS2 | A2 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -1255,6 +1289,61 @@ Tencent and Aliyun mirrors ran at ~13 MB/s; the Tsinghua mirror returned 403. `o
   - FP16 engine 7.8 MB; GPU compute 0.61 ms (median and p99); host latency 0.63 ms; Python loop step 0.84 / 1.20 ms (median / p99).
   - Largest action difference to ONNX Runtime over the replay 5.6e-3 (mean 9.9e-4); first 50 steps 4.6e-3, last 50 steps 4.8e-3, so no drift.
   - The same numbers as the Go2 picks.
+
+#### Results (2026-12-22 16:30)
+- B2-W and A2, seeds 2–4 (counts out of 24, falls in brackets; L3 pit 22 / 20 cm, L2 pit 15.7 / 14.3 cm):
+
+| Run | Overall | L3 pit 8 s / 15 s | L2 pit, camera off | L2 pit, map 8 cm low | L3 descent, camera off | Screen / held-out |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| B2-W s2 (`2026-12-22_09-51-01`) | 279 / 288 | 17 (1) / 20 (4) | 24 | 21 (1) | 15 (6) | PASS / PASS |
+| B2-W s2, held-out | 282 / 288 | 19 (1) / 17 (6) | 22 | 23 (1) | 11 (12) | |
+| **B2-W s3 (`2026-12-22_11-35-47`)** | 282 / 288 | 19 / 22 (1) | 24 | 24 | 19 (5) | **PASS / PASS** |
+| B2-W s3, held-out | 281 / 288 | 17 / 18 | 24 | 23 | 22 (1) | |
+| B2-W s4 (`2026-12-22_13-26-41`) | 271 / 288 | 7 / 13 | 24 | 19 (1) | 22 (2) | fails |
+| A2 s2 (`2026-12-22_10-40-26`) | 266 / 288 | 2 (1) / 2 (3) | 23 | 18 | 20 (4) | fails |
+| A2 s3 (`2026-12-22_12-30-42`) | 248 / 288 | 2 / 6 | 7 | 22 | 6 (15) | fails |
+| A2 s4 (`2026-12-22_14-22-08`) | 264 / 288 | 4 (4) / 7 (6) | 18 | 21 | 5 (10) | fails |
+
+  - B2-W pick: s3, 2 of 4 seeds pass. A2: 0 of 4 pass and none is close on the 20 cm pit (2–12 of 24 within 15 s), so check its step cap, estimated gains and joint friction before more seeds.
+  - AS2 s2 started at 16:17, once the R1 runs had ended.
+- **Paused by the user, 16:44.** All training on the server is stopped, and the A2 and B2-W plans are on hold.
+  - AS2 s2 (`2026-12-22_16-17-29`) was stopped at 69 % of its iterations and not evaluated; its run dir holds an intermediate checkpoint. AS2 s3 never started.
+  - The queue loop is stopped, `campaign/STOP` is set, and both AS2 lines in `queue.txt` are commented out (`# PAUSED`). To resume: remove `STOP`, edit `queue.txt`, start the loop (§4 "Server Job Queue").
+  - Open proposals, not approved: A2 and AS2 with Unitree's official parameters; R1 with the official gains and without `base_lin_vel` in the actor.
+- R1 torque limits. The joint limits (60 / 50 Nm) were in every version of `r1.xml` used for training; the 2026-12-22 change to `r1.py` is a comment only. Torque use in the training env (nominal dynamics, random commands and pushes, 256 envs, no mismatch), max of the three policies:
+  - 99.9th percentile: hip pitch 27, hip roll 35, knee 45, ankle pitch 38 Nm; at the limit in at most 0.004 % of samples;
+  - joint limits ×0.7 (42 / 35 Nm): no falls in 1792 env-seconds, same velocity error; ×0.5 (30 / 25 Nm): 27, 72 and 69 falls (`r1_lift_sw5air_s2`, `r1_dr_s2`, `r1_dr_fine01_s2`);
+  - joint speeds stay below the URDF limits (18.8 rad/s hip / knee, 30 ankle) apart from single samples.
+  - So no retraining for the torque limits. The PD gains and armatures are G1's; Unitree publishes R1 values (§4, table).
+- R1 round 2 (step response, 32 envs, no pushes, no falls anywhere; median time to 90 % nominal / 20 ms delay / Kp, Kd ×0.8): `r1_lift_sw5air_s2` 0.38 / 0.36 / 0.36 s, `r1_dr_s2` 0.52 / 0.50 / 0.58 s, `r1_dr_fine01_s2` 0.54 / 0.50 / 0.36 s. Swing peak 6.4–8.3 cm.
+  - The backward start is not fixed: nominally both settle at −0.26 m/s for −0.3, with fine std 0.1 as with 0.2.
+  - With pushes and motor mismatch (training env, 1792 env-seconds), falls:
+
+| Mismatch | `r1_lift_sw5air_s2` | `r1_dr_s2` | `r1_dr_fine01_s2` |
+| :--- | :--- | :--- | :--- |
+| none | 0 | 0 | 0 |
+| 20 ms delay and Kp, Kd ×0.8 (edge of the DR range) | 7 | 0 | 1 |
+| 40 ms delay and Kp, Kd ×0.7 (outside it) | 379 | 26 | 11 |
+
+  - New R1 pick: `r1_dr_s2` (`2026-12-22_09-57-28`). It responds about 0.14 s slower than the lift run but survives motor mismatch. One seed each.
+
+### 2026-12-22 — Humanoid dance + walking: paper review and preparation (no training yet)
+- The user asked how to train a dancing controller in simulation, with basic walking and robustness to floor friction and floor type, after reading SuperMimic (arXiv 2610.28480) and ∇Mimic (arXiv 2610.41654). The server was busy (A2 / B2-W seeds, two R1 DR runs).
+- ∇Mimic: exact NablaEngine gradients, per-sample median clipping (κ = 3) and multistep regression onto action targets. On LAFAN1 with self-collisions it reaches 0.866 in 5.3 min and plateaus at 0.929. SuperMimic's official code plateaus at 0.838 in the same physics.
+- Code: ∇Mimic now lives in ∇PO (`sailab-ai/NablaPO`, cloned to `~/Code/NablaPO`, commit e5ff5c1). ∇PO's joint joystick + tracking demo is the closest match to the request (G1 only).
+- Done: LAFAN1 G1 data downloaded and converted (§4 "Humanoid Motion Tracking"), copied to the server; SuperMimic G1 smoke run on the workstation passed.
+- Not done: installing ∇PO's environment. The auto-mode check blocked running its setup script, so this waits for the user.
+- Open: target robot (G1: ready data and code; R1: needs retargeting, e.g. GMR has no R1, and an R1 tracking config); data licence (LAFAN1 is non-commercial; BONES-SEED is gated, licence "other").
+
+### 2026-12-22 (afternoon) — R1 dance: retargeting and the R1 model for ∇PO
+- The user chose R1 as the target. `~/Code/NablaPO` now has `origin` = `RuiTen-DM/NablaPO` and `upstream` = `sailab-ai/NablaPO`; the work is on branch `r1-port` (not committed).
+- `src/nablapo/tasks/r1/` (`robot.py`, `model.py`): 24 joints, 24 collision capsules plus the floor, 258 explicit contact pairs, vendor masses / inertias / joint ranges, the smaller vendor torque limit per joint, G1 armatures and the 10 Hz gain rule (not R1 data). `tests/test_r1_model.py`: 5 tests, MuJoCo only.
+- `scripts/retarget_r1.py`: G1 CSV → R1 CSV by per-frame IK. Link orientations carry over, positions scale by 0.938, the pelvis takes up the missing waist pitch. 40 clips (264,705 frames) in 56 s on the workstation, into `~/Code/data/lafan1_r1` (`report.json` holds the per-clip numbers); side-by-side videos in `~/Code/data/lafan1_r1_videos`.
+- Quality over all 40 clips: sole position error p99 ≤ 0.06 cm, max 1.1 cm; foot slip no higher than the source; torso error p95 ≤ 6.2° (median clip 4.1°, dance clips 2.6–4.7°); joint speeds about the source's (up to 2× in single frames of walk3_subject1 / 4).
+- The first version was wrong in 6 clips: the IK got stuck with a hyperextended knee and a flipped hip, in places with correct soles. Fixed with a weak prior on the G1's joint angles, a re-solve from the G1 pose and a knee lower bound of 0; the report now has `flip_share` / `leg_dev_max`.
+- Left in the data: hand–thigh overlap (sprint 16 % of frames, walk 3 %, dance 1 %; up to 8.5 cm) and floor penetration in the get-up clips (up to 16.5 cm; the G1 source has up to 16.8 cm). `dance2_subject4` contains a headstand.
+- The output is an adaptation of CC BY-NC-ND data: internal use only, never in a repository.
+- Not done: NablaEngine check of the R1 model (needs ∇PO's environment), the R1 tracking / joystick tasks, dynamic feasibility under the torque limits.
 
 ### Reference: Miki et al. 2022, "Learning robust perceptive locomotion for quadrupedal robots in the wild" (Science Robotics, arXiv 2201.08117)
 The user pointed to this paper on 2026-12-17. ANYmal C in RaiSim; teacher–student training.
